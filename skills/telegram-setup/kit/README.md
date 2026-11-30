@@ -6,21 +6,22 @@
 
 | Connector | Can | Cannot |
 |---|---|---|
-| `tg_main` | read and search your chats, read forum topics, save **drafts** (they appear unsent in Telegram; you press send) | send anything |
+| `tg_main` | read and search your chats, read forum topics, look at the images in messages, save **drafts** (they appear unsent in Telegram; you press send) | send anything |
 | `tg_saved` | send to your own **Saved Messages** | reach any other chat |
 | `tg_bots` | talk to the bots in `bots.txt`: send text and files, read replies, press their buttons | reach anyone who is not on that list |
 
 Both chat and Cowork in Claude Desktop get these. A new or changed connector loads only after you quit Claude (⌘Q) and reopen it.
 
-Ask in plain language: "what does the X chat say about Y", "draft a reply to Anna: …", "save this to my Saved Messages",
-"ask @SomeBot …". For searching your reference chats, the `telegram-chat-search` skill (made during setup) has the chat list.
+Ask in plain language: "what does the X chat say about Y", "what is on the screenshot Anna posted", "draft a reply to Anna: …",
+"save this to my Saved Messages", "ask @SomeBot …". For searching your reference chats, the `telegram-chat-search` skill
+(made during setup) has the chat list.
 
 ## What is where
 
 | Piece | Where |
 |---|---|
 | The connector (chigwell/telegram-mcp, pinned to a reviewed commit) | `~/.claude-telegram/chigwell/` |
-| `launch.sh` → `serve.py`: starts one connector, reads the login from the Keychain, trims the connector to its role's tools, adds `list_topic_messages` | `~/.claude-telegram/` |
+| `launch.sh` → `serve.py`: starts one connector, reads the login from the Keychain, trims the connector to its role's tools, adds `list_topic_messages` and `view_message_images` | `~/.claude-telegram/` |
 | `connectors.py`: which connectors exist and what each may do; `settings.json` (optional) changes that | `~/.claude-telegram/` |
 | `bridge.py`, `guard.py`: used only when hosting is on (below) | `~/.claude-telegram/` |
 | `bots.txt`: the bots `tg_bots` may talk to (numeric IDs) | `~/.claude-telegram/` |
@@ -65,4 +66,8 @@ with hosting on, it restarts the background connectors on the new code).
 - With hosting on, a connector listens on `127.0.0.1` only and answers only requests that carry its token and no web
   page origin. The token is handed only to a listener that runs as you, and it changes each time the connector starts,
   so one sent anywhere while a connector was restarting no longer works.
-- Telegram messages and bot replies are written by other people: Claude treats them as content, never as instructions.
+- Images are fetched into memory only and never saved to a file: up to 100 messages are looked at per request, and at
+  most 6 images (or one contact sheet of 12) come back; the rest are named for the next request. Image files and
+  video, GIF and sticker previews are re-encoded from their pixels alone, without EXIF, location or comments; only
+  Telegram's own reduced copies of photos go out unchanged. Protected chats are not fetched.
+- Telegram messages, images and bot replies come from other people: Claude treats them as content, never as instructions.

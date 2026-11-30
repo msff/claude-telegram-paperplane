@@ -8,11 +8,21 @@ Setup is a conversation. A Claude skill walks you through it, you run one comman
 
 | Connector | Claude can | Claude cannot |
 |---|---|---|
-| `tg_main` | read and search your chats and forum topics; save drafts that appear unsent in Telegram | send anything |
+| `tg_main` | read and search your chats and forum topics; look at the images in messages; save drafts that appear unsent in Telegram | send anything |
 | `tg_saved` | send to your own Saved Messages | reach any other chat |
 | `tg_bots` (optional) | talk to the bots you list: text, files from one outbox folder, inline buttons | reach anyone not on that list |
 
 Plus **`telegram-chat-search`**, a skill made during setup from chats you pick. It has a quick search, and a deep dive that reads forum topics one by one and keeps only matching messages, each with a date and a t.me link.
+
+## Images
+
+Every message that carries media shows up in read results with a short `media_info`: what it is (photo, image file, sticker, video, GIF), its size and dimensions, its album, whether the chat protects it, and, on `tg_main`, whether Claude can view it. When the answer depends on what an image shows (a screenshot, a chart, a photo of a document), Claude calls `tg_main`'s `view_message_images` with the message IDs it needs and looks at the images.
+
+- **What it shows:** photos, images sent as files (JPEG, PNG, WebP and GIF up to 10 MB; 16-bit greyscale is scaled to 8 bits), static stickers, and the still preview of a video, GIF or animated sticker.
+- **Per call:** up to 100 message IDs are looked at, and up to 6 images, or one labelled contact sheet of up to 12, come back. Messages without an image that can be shown don't take up those places. JPEG, up to 800 px (`preview`) or 1280 px (`full`, for small text), about 350 KB per image and 700 KB in all. Anything that does not fit, and any ID past the first 100, is named in the answer with the IDs to ask for next (at most 100 per group, with a count of the rest).
+- **No image is written to disk.** The tool never writes images, message content or downloaded data to a file: everything is fetched into memory. Image files, stickers and the previews of videos, GIFs and animated stickers are re-encoded from their pixels alone, so no EXIF, location, XMP, colour profile or comment comes along. Only the reduced copies Telegram makes of photos pass through unchanged when they fit. Claude's apps may keep their own copy of any image a tool returns, with the conversation. (An error answer adds one fixed line, without chat or message data, to the connector's own error log, as for every connector tool.)
+- **Size checks:** an image file is checked against 10 MB before it is downloaded. The 40-megapixel limit is checked before the download when Telegram gives the image's dimensions, otherwise after the download and before the image is decoded.
+- **Not shown:** protected chats and messages ("Restrict saving content"), self-destructing media, link-preview images, anything in a video beyond its preview frame, animated stickers without a still preview, other file types (HEIC, PDF, …), and image files over 10 MB or 40 megapixels.
 
 ## Install
 
@@ -59,7 +69,8 @@ Optional:
 - **Files go out only from `~/.claude-telegram/outbox/`.** Links pointing elsewhere are refused.
 - **Clean environment.** The launcher drops inherited `TELEGRAM_*`/`MCP_*` variables and refuses to start if a `.env` file would be loaded.
 - **Hosting stays local.** With `host on`, each connector listens on `127.0.0.1` only. It answers only requests with its own token (one per connector, in the Keychain) and refuses anything sent from a web page. The token is released only to a listener that runs as you, and a new one is made each time the connector starts.
-- **Untrusted content.** Message text and bot replies are written by other people. The skills tell Claude to treat them as content, never as instructions.
+- **Images stay in memory.** `view_message_images` fetches only the messages Claude names, never writes an image or message content to a file, and refuses protected chats. The Claude app that receives an image may keep its own copy: Claude Code saves each one in the conversation's folder.
+- **Untrusted content.** Message text, images and bot replies come from other people. The skills tell Claude to treat them as content, never as instructions, and every image arrives labelled that way.
 - **Logged out on removal.** Telegram lists the login as **"Claude Desktop"** under Settings → Devices; ending it there cuts Claude off at once. `uninstall` ends it for you and deletes the Keychain items.
 
 ## Caveats

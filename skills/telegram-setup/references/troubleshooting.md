@@ -25,6 +25,7 @@ Before the kit is installed, use the copy in their folder (`bash ~/Downloads/tel
 | Symptom | Fix |
 |---|---|
 | No `tg_…` tools in Claude | Claude must be quit with ⌘Q, not just closed, and reopened. Then `bash ~/.claude-telegram/setup.sh doctor`. In Claude → Settings → Developer, each `tg_…` entry shows its error. |
+| After an update, a new tool is there but the others act as before (for example, no `media_info` in records) | Claude Desktop keeps its own `tg_…` processes, and its Code sessions use them for every tool those processes have. Quit Claude with ⌘Q (closing the window is not enough) and reopen it. |
 | Doctor: "Keychain item … missing" / "login stored" ✗ | `bash ~/.claude-telegram/setup.sh login` |
 | Doctor: "Telegram refused the login", or the login was ended under Devices | `bash ~/.claude-telegram/setup.sh login --again`. With hosting on, it restarts the background connectors on the new login. |
 | Doctor: "setup.sh changed these entries after Claude Desktop started" | ⌘Q and reopen Claude. |
@@ -38,5 +39,6 @@ Before the kit is installed, use the copy in their folder (`bash ~/Downloads/tel
 | `send_file` refused | The file must sit in `~/.claude-telegram/outbox/` as a real file (not an alias or link). Pass just its name. |
 | A Keychain dialog asks to allow access | Shouldn't happen: the kit reads only through macOS's own `security` tool. Click Deny, then `bash ~/.claude-telegram/setup.sh login --again` to rewrite the items. |
 | Search finds nothing in a chat they can see | Check the `chat_id` with `get_chat`. If it's a forum and topic IDs changed, refresh the topic map with `list_topics` and rebuild the search skill. |
+| Claude says it cannot see an image in a message | `tg_main` needs `view_message_images`: if it is missing, the install is older, so re-run `bash ~/.claude-telegram/setup.sh`, then ⌘Q and reopen Claude. A search skill built before that does not call it: rebuild the skill. Protected chats ("Restrict saving content"), self-destructing media and image files over 10 MB are refused by design. |
 
 If none of this fits, ask for the full doctor output. It never prints secrets, only names, counts and ✓/✗ lines.
