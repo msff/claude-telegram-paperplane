@@ -44,6 +44,7 @@ SECRETS = ("api_id", "api_hash", "session", "user_id")
 FIRST_PORT = 47601
 READY_SECONDS = 90      # a hosted server opens its port only after it reaches Telegram
 UNLOAD_TRIES = 40       # quarter seconds to wait for launchd to let go of a booted-out agent
+PASSWORD_TRIES = 3      # wrong two-step verification passwords before the login stops
 _INIT = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "tg-doctor", "version": "1"}}
 
 API_HELP = """
@@ -157,6 +158,31 @@ def print_qr(url):
     qr.print_ascii(invert=dark)
 
 
+async def two_step_password(client):
+    """Ask for the two-step verification password until Telegram takes it.
+
+    Telethon raises ValueError for an empty password and PasswordHashInvalidError for a
+    wrong one, which ended the login with a traceback. An empty answer is asked again
+    without reaching Telegram; a wrong one is asked again up to PASSWORD_TRIES times.
+    """
+    from telethon.errors import PasswordHashInvalidError
+    wrong = 0
+    while True:
+        password = getpass.getpass("Two-step verification password (hidden): ")
+        if not password:
+            print("Nothing was typed. Type your Telegram cloud password "
+                  "(Settings → Privacy and Security → Two-Step Verification).")
+            continue
+        try:
+            await client.sign_in(password=password)
+            return
+        except PasswordHashInvalidError:
+            wrong += 1
+            if wrong >= PASSWORD_TRIES:
+                sys.exit(f"✗ the two-step verification password was wrong {wrong} times; run setup.sh again")
+            print("✗ That password is not right. Try again.")
+
+
 async def interactive_login(client, phone):
     from telethon.errors import SessionPasswordNeededError
     try:
@@ -178,7 +204,7 @@ async def interactive_login(client, phone):
                 await qr.recreate()
         sys.exit("✗ the QR code was not scanned; run setup.sh again")
     except SessionPasswordNeededError:
-        await client.sign_in(password=getpass.getpass("Two-step verification password (hidden): "))
+        await two_step_password(client)
 
 
 async def cmd_login(args):
