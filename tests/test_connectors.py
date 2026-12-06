@@ -32,7 +32,7 @@ class DefaultsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             s = connectors.load(Path(d) / "settings.json")
         self.assertEqual(list(s.connectors), ["tg_main", "tg_saved", "tg_bots"])
-        self.assertEqual([len(c.role.tools) for c in s.connectors.values()], [14, 1, 6])
+        self.assertEqual([len(c.role.tools) for c in s.connectors.values()], [15, 1, 6])
         self.assertEqual(s.service, "claude-telegram")
         self.assertFalse(s.hosted)
         self.assertTrue(all(c.clients == ("desktop",) for c in s.connectors.values()))

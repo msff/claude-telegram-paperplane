@@ -37,7 +37,8 @@ class Role:
 
 ROLES = {
     "read": Role("read-only+save_draft",
-                 READS + ("get_drafts", "search_contacts", "get_direct_chat_by_contact", "save_draft"),
+                 READS + ("get_drafts", "search_contacts", "get_direct_chat_by_contact", "save_draft",
+                          "view_message_images"),
                  whoami=True),
     "saved": Role("read-only+send_message", ("send_message",), chats="own"),
     "bots": Role("read-only+send_message,press_inline_button,send_file",
