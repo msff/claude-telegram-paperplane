@@ -14,7 +14,7 @@ Before the kit is installed, use the copy in their folder (`bash ~/Downloads/tel
 | my.telegram.org says "ERROR" on Create application | A known Telegram quirk. Turn off any VPN, try another browser, make the short name unique (letters and digits, 5–32), or try again later. |
 | "api_hash is 32 characters…" keeps repeating | They copied extra text. Copy only the hash value; it is invisible while pasting, so paste once and press Enter. |
 | QR code won't scan | The Terminal colours are unusual. Ctrl-C, then `bash ~/.claude-telegram/setup.sh login --phone`. |
-| Asks for "Two-step verification password" | Their Telegram cloud password (Settings → Privacy and Security → Two-Step Verification), not the phone code. |
+| Asks for "Two-step verification password" | Their Telegram cloud password (Settings → Privacy and Security → Two-Step Verification), not the phone code. An empty or wrong answer asks again; after 3 wrong ones setup stops, so run it again. |
 | "FloodWait" or "wait N seconds" | Telegram rate limit: wait that long, then run setup again. |
 | "the connector checkout is not at the reviewed commit" | Run `rm -rf ~/.claude-telegram/chigwell`, then setup again. |
 | "is not valid JSON" (Desktop config) | Claude → Settings → Developer → Edit Config; fix or empty the file (`{}`), then run setup again. A `.bak-…` copy sits next to it if setup wrote it before. |
