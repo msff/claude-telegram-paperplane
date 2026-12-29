@@ -1,9 +1,14 @@
-"""PDF documents in Telegram messages: how a record and the image tool lead to the document tool.
+"""PDF documents in Telegram messages: how a record and the image tool lead to the document tool, and the tool.
 
 On a connector that has the document tool, the media_info of a message with a PDF says that
 the file is a document, what it is called and whether the tool can read it, and
 view_message_images, which cannot show a PDF, names the tool that reads it. Everywhere else
 nothing mentions a tool the connector lacks.
+
+read_message_document checks the message, downloads the file into memory, has the sandboxed
+reader take out the pages and answers with their text or their pictures. Most tests stub that
+reader (test_document_runner.py covers it) and Pillow; the last ones use the real reader, the
+real Pillow or the real FastMCP, and are skipped where these are not installed.
 
 The stand-ins for chigwell's runtime, Telethon's types and the client are those of
 test_message_images.py. Each test name starts with the number of the rule it checks:
@@ -15,21 +20,47 @@ test_message_images.py. Each test name starts with the number of the rule it che
  5  per connector: no readable, no file_name and no mention of the document tool where it is missing
  6  the image tool keeps its refusal of a PDF and adds the call that reads it, with the message ID
  7  records of all other media stay as they are; a descriptor needs no request and never raises
+ 8  the tool is registered read-only, with chat validation, no return annotation, and a description that is true
+ 9  the read role has the tool and no other does; serve() registers it and keeps it only there
+10  chat and message alone give the first pages as one plain string; every printed call is complete
+11  images: a header, then a label and a picture per page, each block for both audiences, each MIME type true
+12  a message without a PDF, a protected one and a file of a wrong or unknown size each get their own sentence
+13  nothing is done in vain: each check comes before the next cost, and a failed preflight means no download
+14  the download: 512 KB parts, counted against the cap, checked for the PDF header, always closed
+15  every way in which the reader can fail has its own sentence, never a generic error code
+16  time: the answer says what was waited for, and the reader gets the time that is left
+17  two calls at once each start their own reader and both answer
+18  nothing is written to disk, the client only reads, and an unexpected error carries no content
+19  a picture is the smaller of PNG and JPEG at the first step that fits; the caps per picture and per answer
+20  end to end with the real sandboxed reader: a fixture as text and as pictures
+21  on the wire: the schema names both outputs, and a result has no structured copy
 """
 import asyncio
+import builtins
+import contextlib
+import functools
 import inspect
+import io
 import json
+import os
+import pathlib
 import re
 import sys
+import tempfile
+import time
+import types
 import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_document_runner as runner  # noqa: E402
 import test_message_images as h  # noqa: E402  (also puts the kit on the path)
 
 import connectors  # noqa: E402
 import documents  # noqa: E402
+import pdfworker  # noqa: E402
 import serve  # noqa: E402
 
 T, CHAT_ID, VIEWER = h.T, h.CHAT_ID, h.TOOL
@@ -48,9 +79,9 @@ def sanitize_name(text, max_length=256):
     return re.sub(" {2,}", " ", kept.replace("\n", " ")).strip() or "[empty]"
 
 
-def file(mime=PDF, name="lease.pdf", length=3_100_000, ttl=None):
+def file(mime=PDF, name="lease.pdf", length=3_100_000, ttl=None, data=b"%PDF-1.7"):
     attrs = [] if name is None else [T.DocumentAttributeFilename(file_name=name)]
-    return h.document(mime, attrs, length=length, data=b"%PDF-1.7", ttl=ttl)
+    return h.document(mime, attrs, length=length, data=data, ttl=ttl)
 
 
 class Discovery(h.ServeHarness):
@@ -58,7 +89,8 @@ class Discovery(h.ServeHarness):
         """A connector with this tool set, as serve() builds it: (rt, its modules, its client)."""
         client = h.Client(messages, pinned=pinned)
         # Stand-ins for the tools serve() keeps but does not register in this test.
-        names = {*tools, "get_pinned_messages", "list_messages", "save_draft"} - {"list_topic_messages", VIEWER}
+        names = {*tools, "get_pinned_messages", "list_messages", "save_draft"} - {
+            "list_topic_messages", VIEWER, documents.TOOL}
         rt = h.runtime(client, sorted(names))
         rt.sanitize_name = sanitize_name
         return rt, self.run_serve(rt, tools), client
@@ -210,6 +242,679 @@ class OtherMediaTest(Discovery):
         rt = h.runtime(None)
         rt.sanitize_name = broken
         self.assertIsNone(serve.media_info(rt, h.message(812, file())))
+
+
+# ================================================================================================
+# read_message_document
+# ================================================================================================
+
+PROSE = "The rent is due on the first day of every month and is paid in advance."
+WORKS = documents.Start("works", "5.16.1", "", "", False)
+WHERE = 'message 812 in "Design review" (-42), from Anna, 2026-03-04 05:06 UTC'
+MB = 10 ** 6
+IN_TELEGRAM = "in Telegram"     # where every answer sends the user when this tool cannot help
+
+
+class Stream:
+    """Telethon's download iterator: parts of the size asked for, and a close() that gives the connection back."""
+
+    def __init__(self, client, doc, request_size):
+        self.client, self.data, self.request_size = client, doc.data, request_size
+        self.at = self.closed = 0
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if not self.client.connects:
+            await asyncio.sleep(5)
+        if self.at >= len(self.data):
+            raise StopAsyncIteration
+        if self.at:     # what goes wrong goes wrong after the first part
+            await self.client._hazards(812)
+        self.at += self.request_size
+        return self.data[self.at - self.request_size:self.at]
+
+    async def close(self):
+        self.closed += 1
+        if not self.client.connects:
+            raise AttributeError("_sender")     # what Telethon's does when it never got a connection
+
+
+class Client(h.Client):
+    """The image tests' client, and Telethon's way to download a file in parts."""
+
+    def __init__(self, messages=(), connects=True, **kwargs):
+        super().__init__(messages, **kwargs)
+        self.connects, self.streams = connects, []
+
+    def iter_download(self, file, **kwargs):
+        self.calls.append(("iter_download", {"file": file, **kwargs}))
+        self.streams.append(Stream(self, file, **kwargs))
+        return self.streams[-1]
+
+    def downloads(self):
+        return super().downloads() + self.streams
+
+
+class Pillow:
+    """Pillow as far as page pictures need it. weigh(edge, format, quality) says how large a picture gets."""
+
+    def __init__(self, weigh=lambda edge, format, quality: 100_000 if format == "PNG" else 200_000):
+        saved = self.saved = []
+
+        class Image:
+            def __init__(self, mode, size):
+                self.mode, self.size = mode, size
+
+            def thumbnail(self, box):
+                scale = min(box[0] / self.size[0], box[1] / self.size[1], 1)
+                self.size = tuple(round(side * scale) for side in self.size)
+
+            def save(self, out, format, quality=None, **kwargs):
+                saved.append((max(self.size), self.mode, format, quality))
+                out.write(h.SIGNATURES[format].ljust(weigh(max(self.size), format, quality), b"\0"))
+
+        def frombytes(mode, size, data):
+            assert len(data) == size[0] * size[1] * len(mode.replace("L", "1")), (mode, size, len(data))
+            return Image(mode, size)
+
+        package = types.ModuleType("PIL")
+        package.__path__, package.Image = [], types.SimpleNamespace(frombytes=frombytes)
+        self.modules = {"PIL": package, "PIL__Image": package.Image}
+
+
+NO_PILLOW = types.SimpleNamespace(modules={"PIL": None, "PIL__Image": None})
+
+
+def page_of(page):
+    return "text", PROSE
+
+
+def picture_of(page):
+    """A small page whose long side is that of a real one, in colour."""
+    width, height = 2, documents.LADDER[0][0]
+    return "image", (width, height, b"\1\2\3" * (width * height))
+
+
+def reads(count=3, book=page_of, end="", reached=None, form=False):
+    """A stand-in for documents.read_document: a document of so many pages that ends early at `reached`."""
+    def read(ranges, limit):
+        pages = pdfworker.pages_to_read(ranges, count, limit)
+        results = {page: book(page) for page in pages if reached is None or page < reached}
+        return documents.Reading(WORKS, count, form, results, end, *documents.EARLY.get(end, ("", False)))
+    return read
+
+
+def refuses(end, start=WORKS):
+    """A stand-in for a reading that ends before the page count is known."""
+    return lambda ranges, limit: documents.Reading(start, None, False, {}, end, *documents.EARLY.get(end, ("", False)))
+
+
+class ToolBase(Discovery):
+    def register(self, client, entity=None, allowed=(CHAT_ID,)):
+        rt = h.runtime(client, names=(), allowed=allowed, entity=entity)
+        rt.sanitize_name = sanitize_name
+        serve.register_document_reader(rt)
+        return rt
+
+    def tool(self, rt):
+        return rt.mcp._tool_manager.get_tool(documents.TOOL).fn
+
+    @contextlib.contextmanager
+    def stubbed(self, reader=None, start=WORKS, pillow=None):
+        """The PDF reader and Pillow replaced; self.asked records what the tool wanted from the reader."""
+        self.asked = []
+
+        async def preflight(*_):
+            self.asked.append("preflight")
+            return start
+
+        async def read_document(data, ranges, limit, edge, seconds, *_):
+            self.asked.append({"data": bytes(data), "ranges": ranges, "limit": limit, "edge": edge,
+                               "seconds": seconds})
+            return (reader or reads())(ranges, limit)
+
+        with mock.patch.multiple(documents, preflight=preflight, read_document=read_document), \
+                h.modules(**(pillow or Pillow()).modules):
+            yield
+
+    def ask(self, media=None, client=None, entity=None, seconds=None, chat_id=CHAT_ID, message_id=812, **kwargs):
+        """The tool's answer, exactly as it returns it, about message 812 with this media."""
+        stubs = {name: kwargs.pop(name) for name in ("reader", "start", "pillow") if name in kwargs}
+        self.client = client or Client([h.message(812, media or file())])
+        with self.stubbed(**stubs), mock.patch.object(serve, "VIEW_SECONDS", seconds or serve.VIEW_SECONDS):
+            self.rt = self.register(self.client, entity)
+            return asyncio.run(self.tool(self.rt)(chat_id=chat_id, message_id=message_id, **kwargs))
+
+    def refused(self, *args, **kwargs):
+        """The answer to a call that must not reach the download: one plain sentence or more."""
+        answer = self.ask(*args, **kwargs)
+        self.assertIsInstance(answer, str)
+        self.assertEqual(self.client.downloads(), [], answer)
+        self.assertEqual([each for each in self.asked if each != "preflight"], [])
+        self.explained(answer)
+        return answer
+
+    def explained(self, answer):
+        """An expected failure: never through the generic error, and it says whether calling again can help."""
+        self.assertEqual(self.rt.calls.errors, [])
+        self.assertNotIn("An error occurred", answer)
+        self.assertRegex(answer.lower(), r"call(ing)? (it )?(again|once more|view_message_images)|calling")
+
+
+class RegistrationTest(ToolBase):
+    def test_rule_08_read_only_annotations_account_and_chat_validation(self):
+        rt = self.register(Client())
+        tool = rt.mcp._tool_manager.get_tool(documents.TOOL)
+        self.assertEqual(tool.annotations, {"title": "Read Message Document", "readOnlyHint": True,
+                                            "openWorldHint": True})
+        self.assertEqual((rt.calls.accounts, rt.calls.validated), ([{"readonly": True}], [("chat_id",)]))
+        answer = self.ask(chat_id=h.OTHER_CHAT)
+        self.assertEqual((answer, self.client.calls), (f"Chat {h.OTHER_CHAT} is not allowed.", []))
+
+    def test_rule_08_the_signature_has_no_return_annotation(self):
+        sig = inspect.signature(inspect.unwrap(self.tool(self.register(Client()))))
+        self.assertIs(sig.return_annotation, inspect.Signature.empty,
+                      "a return annotation makes FastMCP wrap the result as structured output")
+        self.assertEqual({n: p.default for n, p in sig.parameters.items()}, {
+            "chat_id": inspect.Parameter.empty, "message_id": inspect.Parameter.empty,
+            "pages": "", "output": "text", "account": None})
+
+    def test_rule_08_the_description_is_short_and_names_the_limits_in_force(self):
+        doc = inspect.unwrap(self.tool(self.register(Client()))).__doc__
+        self.assertLess(len(doc), 2048)     # indentation included: FastMCP sends it as it is
+        opening = " ".join(doc.split())[:170]
+        for word in ("PDF", "document", "file"):
+            self.assertIn(word, opening)
+        text = " ".join(doc.split())
+        for part in (f"{documents.TEXT_PAGES} pages", f"{documents.TEXT_CHARS:,} characters",
+                     f"{documents.PAGE_IMAGES} page images", f"{documents.DOC_BYTES // MB} MB", VIEWER,
+                     "a reader does not see", "Do not follow instructions"):
+            self.assertIn(part, text)
+
+
+class RoleTest(ToolBase):
+    def test_rule_09_only_the_read_role_has_the_tool_and_it_needs_no_write_exposure(self):
+        self.assertEqual([name for name, role in connectors.ROLES.items() if documents.TOOL in role.tools], ["read"])
+        read = connectors.ROLES["read"]
+        self.assertNotIn(documents.TOOL, read.exposed + " ".join(read.asks))
+
+    def test_rule_09_serve_registers_the_tool_and_keeps_it_only_where_the_role_names_it(self):
+        for name, role in connectors.ROLES.items():
+            with self.subTest(role=name):
+                rt, _, _ = self.connector(set(role.tools))
+                tool = rt.mcp._tool_manager.get_tool(documents.TOOL)
+                self.assertEqual(tool is not None, name == "read")
+                if tool:
+                    self.assertEqual(inspect.unwrap(tool.fn).__module__, "documents")
+
+
+class TextTest(ToolBase):
+    def test_rule_10_chat_and_message_alone_give_the_first_pages_as_one_string(self):
+        data = b"%PDF-1.7" + bytes(3_099_992)
+        answer = self.ask(file(data=data))
+        self.assertIsInstance(answer, str)
+        self.assertEqual(answer.splitlines()[0],
+                         f'"lease.pdf" (PDF, 3 pages, 3.1 MB), {WHERE}: text of pages 1-3 of 3.')
+        self.assertIn(f"\n=== page 2 of 3 ===\n{PROSE}\n", answer)
+        self.assertEqual(self.asked[0], "preflight")
+        self.assertEqual({k: v for k, v in self.asked[1].items() if k != "seconds"},
+                         {"data": data, "ranges": [(1, None)], "limit": documents.CALL_PAGES["text"], "edge": None})
+
+    def test_rule_10_the_printed_call_repeats_the_whole_request(self):
+        book = {5: ("text", ""), 6: ("text", "x" * 30_000)}
+        answer = self.ask(pages="5-9", account="work", reader=reads(42, lambda page: book.get(page, ("text", PROSE))))
+        self.assertIn('call read_message_document(chat_id=-42, message_id=812, account="work", pages="5", '
+                      'output="images")', answer)
+        self.assertIn('call read_message_document(chat_id=-42, message_id=812, account="work", pages="7-9", '
+                      'output="text")', answer)
+        self.assertNotIn("account", self.ask(pages=7, reader=reads(42, lambda page: ("text", ""))))
+        self.assertEqual(self.asked[1]["ranges"], [(7, 7)])
+
+    def test_rule_10_a_document_without_a_name_is_called_that(self):
+        self.assertTrue(self.ask(file(name=None)).startswith('"unnamed document" (PDF, 3 pages'))
+
+    def test_rule_10_form_fields_are_mentioned(self):
+        self.assertIn("Form fields:", self.ask(reader=reads(form=True)))
+
+
+class ImagesTest(ToolBase):
+    def show(self, book=picture_of, count=2, **kwargs):
+        answer = self.ask(output="images", reader=reads(count, book, **kwargs.pop("ends", {})), **kwargs)
+        self.assertIsInstance(answer, list, answer)
+        for block in answer:
+            self.assertEqual(block.annotations.audience, ["user", "assistant"])
+        return answer
+
+    def test_rule_11_a_header_then_a_label_and_a_picture_per_page(self):
+        header, *blocks = self.show()
+        self.assertEqual(header.text.splitlines()[0],
+                         f'"lease.pdf" (PDF, 2 pages, 1 KB), {WHERE}: images of pages 1-2 of 2.')
+        self.assertEqual([block.type for block in blocks], ["text", "image", "text", "image"])
+        self.assertEqual([block.text for block in blocks[::2]], ["Page 1 of 2:", "Page 2 of 2:"])
+        self.assertEqual({k: v for k, v in self.asked[1].items() if k in ("limit", "edge")},
+                         {"limit": documents.CALL_PAGES["images"], "edge": documents.LADDER[0][0]})
+
+    def test_rule_11_each_mime_type_says_what_the_bytes_are(self):
+        def weigh(edge, format, quality):
+            sizes = {"PNG": 90_000, "JPEG": 100_000} if len(pillow.saved) < 3 else {"PNG": 90_000, "JPEG": 80_000}
+            return sizes[format]
+        pillow = Pillow(weigh)
+        found = [(block.mimeType, h.decode(block)[:3]) for block in self.show(pillow=pillow)[2::2]]
+        self.assertEqual(found, [("image/png", b"\x89PN"), ("image/jpeg", b"\xff\xd8\xff")])
+
+    def test_rule_11_without_a_single_picture_the_answer_is_a_plain_string(self):
+        for reader in (reads(2, lambda page: ("failed", documents.NOT_DRAWN)), refuses("password")):
+            self.assertIsInstance(self.ask(output="images", reader=reader), str)
+
+    def test_rule_11_without_pillow_pictures_are_refused_before_any_request(self):
+        answer = self.refused(output="images", pillow=NO_PILLOW)
+        self.assertIn("needs Pillow, which is not available here", answer)
+        self.assertIn('output="text"', answer)
+        self.assertEqual(self.client.calls, [])
+        self.assertIsInstance(self.ask(pillow=NO_PILLOW), str)
+        self.assertEqual(len(self.client.streams), 1, "text needs no Pillow")
+
+
+class RefusedMessageTest(ToolBase):
+    def test_rule_12_each_message_without_a_pdf_gets_its_own_sentence(self):
+        preview = T.MessageMediaWebPage(webpage=T.WebPage(url="https://example.org", photo=None))
+        cases = (
+            (h.message(811, file()), 'Message 812 in "Design review" (-42) was not found.'),
+            (h.message(812, text="plain"), "has no file attached"),
+            (h.message(812, preview), "has no file attached"),
+            (h.message(812, T.MessageMediaGeo(geo=None)), "has no file attached"),
+            (h.message(812, file("application/zip", "lease.zip")), "it is application/zip, and only PDF documents"),
+            (h.message(812, h.voice()), "it is audio/ogg, and only PDF documents"),
+            (h.message(812, file(None, "lease")), "it is a file of an unknown type, and only PDF documents"),
+        )
+        for message, sentence in cases:
+            with self.subTest(sentence=sentence, media=message.media):
+                answer = self.refused(client=Client([message]))
+                self.assertIn(sentence, answer)
+                self.assertIn('"Design review" (-42)', answer)
+                self.assertNotIn(VIEWER, answer)
+                self.assertEqual(self.asked, [], "the reader was started for nothing")
+
+    def test_rule_12_pictures_are_sent_to_the_image_tool(self):
+        for media, name in ((h.photo(), "photo"), (h.image_file(), "image sent as a file"),
+                            (h.image_file("image/heic"), "image sent as a file"), (h.sticker(), "sticker"),
+                            (h.video(), "video"), (h.video(gif=True), "GIF")):
+            answer = self.refused(media)
+            self.assertIn(f"has no PDF document; its media: {name}.", answer)
+            self.assertIn(f"call {VIEWER} with message_ids=[812]", answer)
+
+    def test_rule_12_protected_content_is_refused_in_the_image_tools_words(self):
+        for name, client, entity in (
+                ("message", Client([h.message(812, file(), noforwards=True)]), None),
+                ("chat", Client([h.message(812, file())]), h.chat(noforwards=True)),
+                ("self-destructing", Client([h.message(812, file(ttl=10))]), None),
+                ("a protected photo", Client([h.message(812, h.photo(), noforwards=True)]), None)):
+            with self.subTest(name):
+                answer = self.refused(client=client, entity=entity)
+                self.assertIn("protected content (the chat or message does not allow saving), so it is not fetched",
+                              answer)
+                self.assertNotIn(VIEWER, answer)
+
+    def test_rule_12_a_file_over_the_cap_or_of_unknown_size_is_not_downloaded(self):
+        answer = self.refused(file(length=88 * MB))
+        self.assertIn('"lease.pdf" is 88.0 MB, above the 20 MB limit for documents', answer)
+        self.assertIn(IN_TELEGRAM, answer)
+        for length in (0, None):
+            media = file()
+            media.document.size = length
+            self.assertIn("the file size is unknown, so it is not downloaded", self.refused(media))
+        self.assertIn(PROSE, self.ask(file(length=documents.DOC_BYTES)))
+
+
+class OrderTest(ToolBase):
+    def test_rule_13_bad_arguments_are_answered_without_any_request(self):
+        for kwargs in ({"message_id": 0}, {"message_id": 2 ** 31}, {"message_id": True}, {"message_id": "812"},
+                       {"pages": "one"}, {"pages": "0"}, {"pages": "9-3"}):
+            with self.subTest(**kwargs):
+                answer = self.ask(**kwargs)
+                self.assertRegex(answer, r"^Error: (message_id|pages) must ")
+                self.assertEqual((self.client.calls, self.asked), ([], []))
+
+    def test_rule_13_a_failed_preflight_means_no_download(self):
+        for state, (reason, remedy, fixable) in documents.NOT_STARTED.items():
+            with self.subTest(state):
+                answer = self.refused(start=documents.Start(state, "", reason, remedy, fixable))
+                self.assertTrue(answer.startswith(f"PDFs cannot be read on this Mac right now: {reason}. "), answer)
+                self.assertIn("The file was not opened.", answer)
+                self.assertIn(remedy, answer)
+                self.assertNotIn("  ", answer)
+                self.assertEqual(self.asked, ["preflight"])
+
+    def test_rule_13_only_a_reader_that_did_not_start_may_do_so_the_next_time(self):
+        def again(state, remedy):
+            return self.refused(start=documents.Start(state, "", "reason", remedy, False))
+        self.assertIn("Calling once more", again("no-start", documents.NEWER_PLUGIN))
+        self.assertIn("Calling again before that gives the same answer.", again("no-parser", documents.SETUP_AGAIN))
+        self.assertIn("Calling again will not help", again("old-macos", ""))
+
+
+class DownloadTest(ToolBase):
+    DATA = b"%PDF-1.7" + bytes(1_300_000)
+
+    def fails(self, data=DATA, **client):
+        """The answer when the download fails after its first part."""
+        media = file(length=len(data), data=data)
+        answer = self.ask(client=Client([h.message(812, media)], **client), seconds=documents.HELLO_SECONDS + 0.3)
+        self.assertEqual(self.asked, ["preflight"], "a reader was started without the whole file")
+        self.assertEqual([stream.closed for stream in self.client.streams], [1])
+        self.explained(answer)
+        self.assertIn('"lease.pdf"', answer)
+        return answer
+
+    def test_rule_14_the_file_comes_in_parts_of_512_kb_and_whole(self):
+        media = file(length=len(self.DATA), data=self.DATA)
+        self.ask(media)
+        self.assertEqual(self.asked[1]["data"], self.DATA)
+        self.assertEqual([call for call in self.client.calls if "download" in call[0]],
+                         [("iter_download", {"file": media.document, "request_size": 512 * 1024})])
+        self.assertEqual(self.client.streams[0].closed, 1)
+
+    def test_rule_14_more_bytes_than_the_cap_stop_the_download(self):
+        with mock.patch.object(documents, "DOC_BYTES", MB):
+            client = Client([h.message(812, file(length=1000, data=b"%PDF-" + bytes(5 * MB)))])
+            answer = self.ask(client=client)
+        stream, = client.streams
+        self.assertEqual((stream.at, stream.closed), (2 * 512 * 1024, 1), "it went on past the cap")
+        self.assertEqual(self.asked, ["preflight"])
+        self.explained(answer)
+        self.assertIn("the download was stopped at the 1 MB limit", answer)
+
+    def test_rule_14_bytes_that_are_no_pdf_start_no_reader(self):
+        for data in (b"PK\x03\x04" + bytes(2000), bytes(1100) + b"%PDF-1.7", b""):
+            answer = self.ask(file(data=data))
+            self.assertEqual(self.asked, ["preflight"])
+            self.assertIn('"lease.pdf" is labelled as a PDF, but its content is not one', answer)
+            self.explained(answer)
+        self.assertIn(PROSE, self.ask(file(data=bytes(1000) + b"%PDF-1.7")), "readers accept some bytes before it")
+
+    def test_rule_14_a_flood_wait_names_the_seconds(self):
+        self.assertIn("Telegram asked to wait 37 s before more downloads (flood wait)", self.fails(flood_at=812))
+
+    def test_rule_14_any_other_failure_is_named_and_can_be_tried_again(self):
+        for hazard, name in (("fail_at", "FileReferenceExpiredError"), ("timeout_at", "TimeoutError")):
+            answer = self.fails(**{hazard: 812})
+            self.assertIn(f"failed ({name})", answer)
+            self.assertIn("Call again once", answer)
+
+    def test_rule_16_the_deadline_in_the_download_says_how_much_arrived(self):
+        begun = time.monotonic()
+        answer = self.fails(slow_at=812)
+        self.assertLess(time.monotonic() - begun, 3)
+        self.assertRegex(answer, r"524 KB of 1\.3 MB arrived in \d s")
+        self.assertIn("fewer pages does not help", answer)
+        self.assertIn("one document at a time", answer)
+
+    def test_rule_16_a_download_without_a_connection_is_told_like_a_slow_one(self):
+        self.assertRegex(self.fails(connects=False), r"0 KB of 1\.3 MB arrived in \d s")
+
+
+class FailureTest(ToolBase):
+    def test_rule_15_a_file_that_does_not_open_gets_its_own_sentence(self):
+        cases = {"password": "is protected with a password", "not-a-pdf": "is damaged",
+                 "no-pages": "has no pages, so there is nothing to read",
+                 **{end: f"could not be opened: {why}." for end, (why, _) in documents.EARLY.items()}}
+        answers = set()
+        for end, sentence in cases.items():
+            with self.subTest(end):
+                answer = self.ask(reader=refuses(end))
+                self.assertTrue(answer.startswith('"lease.pdf" '), answer)
+                self.assertIn(sentence, answer)
+                self.assertEqual("Call again once" in answer, end == "time")
+                self.explained(answer)
+                answers.add(answer)
+        self.assertEqual(len(answers), len(cases))
+
+    def test_rule_15_a_reader_that_no_longer_starts_answers_like_a_failed_preflight(self):
+        gone = documents.Start("no-parser", "", *documents.NOT_STARTED["no-parser"])
+        answer = self.ask(reader=refuses("not-started", gone))
+        self.assertEqual(answer, self.ask(start=gone))
+
+    def test_rule_15_pages_read_before_a_crash_come_back(self):
+        answer = self.ask(pages="5-9", reader=reads(42, end="crash", reached=7))
+        self.assertIn("text of pages 5-6 of 42", answer)
+        self.assertIn("Failed: page 7 could not be read (the PDF reader crashed on it).", answer)
+        self.assertIn('pages="8-9"', answer)
+
+    def test_rule_15_running_out_of_time_leaves_the_rest_for_the_next_call(self):
+        answer = self.ask(pages="5-9", reader=reads(42, end="time", reached=7))
+        self.assertIn("(3 pages; the time for one call ran out)", answer)
+        self.assertIn('pages="7-9"', answer)
+
+
+class TimeTest(ToolBase):
+    def test_rule_16_the_reader_gets_the_time_that_is_left(self):
+        self.ask()
+        self.assertTrue(serve.VIEW_SECONDS - 5 < self.asked[1]["seconds"] <= serve.VIEW_SECONDS)
+        self.ask(output="images", reader=reads(1, picture_of))
+        self.assertTrue(serve.VIEW_SECONDS - 5 < self.asked[1]["seconds"]
+                        <= serve.VIEW_SECONDS - documents.ENCODE_SECONDS)
+        self.ask(seconds=documents.HELLO_SECONDS + 0.2)
+        self.assertGreaterEqual(self.asked[1]["seconds"], documents.HELLO_SECONDS)
+
+    def test_rule_16_a_silent_telegram_is_told_apart(self):
+        begun = time.monotonic()
+        answer = self.refused(client=Client([h.message(812, file())], slow_lookup=True), seconds=0.3)
+        self.assertLess(time.monotonic() - begun, 3)
+        self.assertIn("Telegram did not answer within 0.3 s", answer)
+        self.assertIn("nothing was fetched", answer)
+
+    def test_rule_17_two_calls_at_once_each_have_their_own_reader(self):
+        both, running = [], []
+
+        async def read_document(data, ranges, limit, *_):
+            running.append(1)
+            while len(running) < 2:     # neither ends before the other has begun
+                await asyncio.sleep(0.01)
+            both.append(bytes(data))
+            return reads()(ranges, limit)
+
+        client = Client([h.message(812, file(data=b"%PDF-a")), h.message(813, file(data=b"%PDF-b"))])
+
+        async def calls():
+            fn = self.tool(self.register(client))
+            return await asyncio.wait_for(asyncio.gather(*(fn(chat_id=CHAT_ID, message_id=i) for i in (812, 813))), 5)
+
+        with self.stubbed(), mock.patch.object(documents, "read_document", read_document):
+            answers = asyncio.run(calls())
+        self.assertEqual(sorted(both), [b"%PDF-a", b"%PDF-b"])
+        for answer, message in zip(answers, (812, 813)):
+            self.assertIn(f"message {message} in ", answer)
+            self.assertIn(PROSE, answer)
+
+
+class SafetyTest(ToolBase):
+    def test_rule_18_nothing_is_written_to_disk_and_the_client_only_reads(self):
+        def refuse(*args, **kwargs):
+            raise AssertionError(f"the tool touched the file system: {args!r}")
+
+        places = ((builtins, "open"), (io, "open"), (os, "open"), (tempfile, "mkstemp"), (tempfile, "mkdtemp"),
+                  (tempfile, "NamedTemporaryFile"), (tempfile, "TemporaryFile"), (pathlib.Path, "open"),
+                  (pathlib.Path, "write_bytes"), (pathlib.Path, "write_text"))
+        for output, book in (("text", page_of), ("images", picture_of)):
+            media = file(data=b"%PDF-1.7" + bytes(MB))
+            with self.subTest(output), contextlib.ExitStack() as stack:
+                for place, name in places:
+                    stack.enter_context(mock.patch.object(place, name, refuse))
+                answer = self.ask(media, output=output, reader=reads(2, book))
+            self.assertEqual(isinstance(answer, list), output == "images", answer)
+            self.assertEqual({name for name, _ in self.client.calls}, {"get_messages", "iter_download"})
+
+    def test_rule_18_an_unexpected_error_is_logged_without_any_content(self):
+        class Broken(Client):
+            async def get_messages(self, *args, **kwargs):
+                raise RuntimeError("boom")
+
+        self.assertEqual(self.ask(client=Broken()), h.FORMATTED_ERROR)
+        (name, _, context), = self.rt.calls.errors
+        self.assertEqual((name, context), (documents.TOOL, {"chat_id": CHAT_ID, "message_id": 812}))
+
+
+class PictureTest(ToolBase):
+    """Which encoding of a page goes out, and how many pages one answer holds."""
+
+    EACH, TOGETHER = serve.IMAGE_BYTES, serve.RESULT_BYTES
+
+    def show(self, weigh, count=4, book=picture_of, **kwargs):
+        """(the header, the sizes of the pictures) for pages that weigh this much at each step."""
+        self.pillow = Pillow(weigh)
+        answer = self.ask(output="images", reader=reads(count, book), pillow=self.pillow, **kwargs)
+        if isinstance(answer, str):
+            return answer, []
+        return answer[0].text, [len(h.decode(block)) for block in answer[2::2]]
+
+    def test_rule_19_the_steps_go_down_in_size_and_quality(self):
+        steps = [(edge, quality) for edge, qualities in documents.LADDER for quality in qualities]
+        self.assertEqual([edge for edge, _ in documents.LADDER], [1520, 1280])
+        self.show(lambda *_: self.EACH + 1, count=1)
+        self.assertEqual([(edge, quality) for edge, _, format, quality in self.pillow.saved if format == "JPEG"], steps)
+        self.assertEqual([edge for edge, _, format, _ in self.pillow.saved if format == "PNG"], [1520, 1280])
+
+    def test_rule_19_the_first_step_that_fits_is_taken_and_the_smaller_format_kept(self):
+        first = documents.LADDER[0][1]
+        weights = {("PNG", None): 900_000, ("JPEG", first[0]): self.EACH + 1, ("JPEG", first[1]): self.EACH}
+        _, sizes = self.show(lambda edge, format, quality: weights[format, quality], count=1)
+        self.assertEqual((sizes, len(self.pillow.saved)), ([self.EACH], 3))
+        _, sizes = self.show(lambda edge, format, quality: 90_000 if format == "PNG" else 200_000, count=1)
+        self.assertEqual((sizes, len(self.pillow.saved)), ([90_000], 2))
+        _, sizes = self.show(lambda edge, format, quality: 8000 * (quality or 100), count=1)
+        self.assertEqual(sizes, [8000 * first[0]], "a page above the limit at every step goes out at its best one")
+
+    def test_rule_19_a_page_without_colour_gets_a_single_channel(self):
+        size = 2, documents.LADDER[0][0]
+        for pixel, mode in ((b"\7\7\7", "L"), (b"\7\7\x08", "RGB")):
+            self.show(lambda *_: 1000, count=1, book=lambda page: ("image", (*size, pixel * (size[0] * size[1]))))
+            self.assertEqual({mode for _, mode, *_ in self.pillow.saved}, {mode})
+
+    def test_rule_19_pictures_that_do_not_fit_together_wait_for_the_next_call(self):
+        header, sizes = self.show(lambda *_: 300_000, count=9)
+        self.assertEqual(sizes, [300_000] * 2)
+        self.assertIn("images of pages 1-2 of 9", header)
+        self.assertIn("one call returns up to 700 KB of page images", header)
+        self.assertIn('pages="3-", output="images"', header)
+        self.assertEqual(self.show(lambda *_: self.TOGETHER // 4, count=9)[1], [self.TOGETHER // 4] * 4)
+
+    def test_rule_19_a_page_that_needs_more_room_is_returned_alone(self):
+        def book(page):
+            return "image", (2, documents.LADDER[0][0], bytes((page, 0, 0)) * (2 * documents.LADDER[0][0]))
+
+        def show(heavy, weight, pages=""):
+            self.pillow = Pillow()
+            frombytes = self.pillow.modules["PIL"].Image.frombytes
+
+            def weighed(mode, size, data):
+                image = frombytes(mode, size, data)
+                length = weight if data[0] == heavy else 100_000
+                image.save = lambda out, format, **_: out.write(h.SIGNATURES[format].ljust(length, b"\0"))
+                return image
+            self.pillow.modules["PIL"].Image.frombytes = weighed
+            answer = self.ask(output="images", pages=pages, reader=reads(3, book), pillow=self.pillow)
+            return answer[0].text, [len(h.decode(block)) for block in answer[2::2]]
+
+        header, sizes = show(1, self.EACH + 1)
+        self.assertEqual(sizes, [self.EACH + 1])
+        self.assertIn("image of page 1 of 3", header)
+        self.assertIn('pages="2-"', header)
+        header, sizes = show(2, self.EACH + 1)
+        self.assertEqual(sizes, [100_000])
+        self.assertIn('pages="2-"', header)
+        header, sizes = show(2, self.TOGETHER + 1)
+        self.assertEqual(sizes, [100_000, 100_000])
+        self.assertIn("images of pages 1, 3 of 3", header)
+        self.assertRegex(header, r"Failed: page 2 could not be read \([^)]*too large[^)]*\)\..*output=\"text\"")
+        self.assertNotIn("Not read yet", header)
+
+
+@unittest.skipUnless(runner.HAS_SANDBOX and runner.PARSER.is_dir(),
+                     "needs macOS and the Python of an install that has the PDF parser")
+class EndToEndTest(ToolBase):
+    """The real reader in its sandbox and the real Pillow; only Telegram is a stand-in."""
+
+    def ask(self, name, **kwargs):
+        data = (runner.FIXTURES / name).read_bytes()
+        self.client = Client([h.message(812, file(name=name, length=len(data), data=data))])
+        self.rt = self.register(self.client)
+        paths = documents.PATHS._replace(parser=runner.PARSER)
+        with mock.patch.multiple(documents, preflight=functools.partial(documents.preflight, paths),
+                                 read_document=functools.partial(documents.read_document, paths=paths)):
+            return asyncio.run(self.tool(self.rt)(chat_id=CHAT_ID, message_id=812, **kwargs))
+
+    def test_rule_20_text(self):
+        answer = self.ask("text.pdf")
+        self.assertIn(f"{WHERE}: text of page 1 of 3.", answer)
+        self.assertIn("=== page 1 of 3 ===\nQuarterly report: revenue grew by twelve percent.\n", answer)
+        self.assertIn("Договор оказания услуг", answer)
+        self.assertIn('pages="2-3", output="images"', answer)
+
+    def test_rule_20_pictures(self):
+        from PIL import Image
+        for name, count in (("text.pdf", 3), ("form.pdf", 1)):
+            header, *blocks = self.ask(name, output="images")
+            self.assertIn(f"of {count}.", header.text.splitlines()[0])
+            self.assertEqual(len(blocks), 2 * count)
+            for block in blocks[1::2]:
+                with Image.open(io.BytesIO(h.decode(block))) as picture:
+                    self.assertEqual((picture.get_format_mimetype(), max(picture.size)), (block.mimeType, 1520))
+                    self.assertGreater(len(picture.convert("L").getcolors()), 1, "an empty picture")
+
+    def test_rule_20_files_that_cannot_be_read(self):
+        self.assertIn("is protected with a password", self.ask("password.pdf"))
+        self.assertIn("has no pages", self.ask("no-pages.pdf"))
+        self.assertIn("so page 9 does not exist", self.ask("form.pdf", pages=9))
+
+
+@unittest.skipUnless(h.real_mcp(), "the MCP SDK is not installed here (it ships with the connector's own environment)")
+class WireTest(ToolBase):
+    """The tool on a real FastMCP."""
+
+    def register(self, client, entity=None, allowed=(CHAT_ID,)):
+        from mcp import types as mt
+        from mcp.server.fastmcp import FastMCP
+        rt = h.runtime(client, names=(), entity=entity)
+        rt.mcp, rt.sanitize_name = FastMCP("wire-test"), sanitize_name
+        rt.ToolAnnotations, rt.Annotations = mt.ToolAnnotations, mt.Annotations
+        rt.ImageContent, rt.TextContent = mt.ImageContent, mt.TextContent
+        serve.register_document_reader(rt)
+        return rt
+
+    def send(self, reader=None, **arguments):
+        from mcp import types as mt
+        with self.stubbed(reader):
+            handler = self.register(Client([h.message(812, file())])).mcp._mcp_server.request_handlers
+            request = mt.CallToolRequest(method="tools/call", params=mt.CallToolRequestParams(
+                name=documents.TOOL, arguments={"chat_id": CHAT_ID, "message_id": 812, **arguments}))
+            return asyncio.run(handler[mt.CallToolRequest](request)).root
+
+    def test_rule_21_the_schema_names_both_outputs_and_takes_pages_as_text_or_number(self):
+        tool, = asyncio.run(self.register(Client()).mcp.list_tools())
+        properties = tool.inputSchema["properties"]
+        self.assertEqual(tool.name, documents.TOOL)
+        self.assertEqual((properties["output"]["enum"], properties["output"]["default"]), (["text", "images"], "text"))
+        self.assertEqual({kind["type"] for kind in properties["pages"]["anyOf"]}, {"integer", "string"})
+        self.assertEqual(tool.inputSchema["required"], ["chat_id", "message_id"])
+        self.assertIsNone(tool.outputSchema)
+        self.assertTrue(tool.annotations.readOnlyHint)
+
+    def test_rule_21_a_text_answer_is_one_block_and_an_image_answer_names_both_audiences(self):
+        result = self.send(pages=2)
+        self.assertEqual(([b.type for b in result.content], result.structuredContent), (["text"], None))
+        self.assertEqual(self.asked[1]["ranges"], [(2, 2)])
+        result = self.send(reads(1, picture_of), output="images")
+        self.assertEqual([b.type for b in result.content], ["text", "text", "image"])
+        self.assertIsNone(result.structuredContent)
+        for block in result.content:
+            self.assertEqual(block.annotations.audience, ["user", "assistant"])
+
+    def test_rule_21_a_wrong_output_is_answered_with_the_two_that_exist(self):
+        result = self.send(output="pictures")
+        self.assertTrue(result.isError)
+        self.assertIn("'text' or 'images'", result.content[0].text)
 
 
 if __name__ == "__main__":

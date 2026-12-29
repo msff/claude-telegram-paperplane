@@ -64,6 +64,7 @@ from unittest import mock
 KIT = Path(__file__).resolve().parents[1] / "skills" / "telegram-setup" / "kit"
 sys.path.insert(0, str(KIT))
 import connectors  # noqa: E402
+import documents  # noqa: E402
 import serve  # noqa: E402
 
 TOOL = "view_message_images"
@@ -741,7 +742,7 @@ class ServeHarness(Base):
         """What chigwell registers for every connector, whatever its role: the role's tools and more."""
         names = set(connectors.ROLES[role].tools) | {"send_message", "get_full_chat", "get_pinned_messages",
                                                      "list_messages", "save_draft"}
-        return sorted(names - {"list_topic_messages", TOOL})  # both come from serve.py
+        return sorted(names - {"list_topic_messages", TOOL, documents.TOOL})  # these come from the kit
 
 
 class ServeTest(ServeHarness):

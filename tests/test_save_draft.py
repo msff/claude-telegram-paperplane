@@ -425,6 +425,7 @@ class ServeTest(Base):
     def test_rule_01_serve_exposes_exactly_the_read_roles_tools_with_the_new_save_draft(self):
         names = list(connectors.ROLES["read"].tools) + ["send_message", "get_full_chat"]
         names.remove("list_topic_messages")  # added by serve's extras
+        names.remove("read_message_document")  # added by serve's document tool
         rt = runtime(Client([dialog(draft(TEXT))]), names)
         self.run_serve(rt)
         manager = rt.mcp._tool_manager
