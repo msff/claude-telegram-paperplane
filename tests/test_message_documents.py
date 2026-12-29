@@ -17,7 +17,7 @@ test_message_images.py. Each test name starts with the number of the rule it che
  2  a PDF is told by its MIME type, and by its name where the type is missing, unknown or octet-stream
  3  readable is false for protected content and for a declared size over the cap, else true
  4  the file name goes through chigwell's sanitizer, holds at most 120 characters, and is left out when absent
- 5  per connector: no readable, no file_name and no mention of the document tool where it is missing
+ 5  where the document tool is missing: kind other, no readable, no file_name and no mention of the tool
  6  the image tool keeps its refusal of a PDF and adds the call that reads it, with the message ID
  7  records of all other media stay as they are; a descriptor needs no request and never raises
  8  the tool is registered read-only, with chat validation, no return annotation, and a description that is true
@@ -174,12 +174,12 @@ class RecordTest(Discovery):
 
 
 class ScopeTest(Discovery):
-    def test_rule_05_a_connector_without_the_tool_gets_neither_new_key(self):
+    def test_rule_05_without_the_tool_a_pdf_is_any_other_file(self):
         for role, tools in OTHER_ROLES.items():
             with self.subTest(role=role):
-                self.assertEqual(self.record(file(), tools), {"kind": "document", "mime_type": PDF, "bytes": 3_100_000})
+                self.assertEqual(self.record(file(), tools), {"kind": "other", "mime_type": PDF, "bytes": 3_100_000})
         self.assertEqual(self.record(file(), WITHOUT_TOOL),
-                         {"kind": "document", "mime_type": PDF, "bytes": 3_100_000, "viewable": False})
+                         {"kind": "other", "mime_type": PDF, "bytes": 3_100_000, "viewable": False})
 
     def test_rule_05_the_image_tool_names_no_tool_the_connector_lacks(self):
         self.assertIn(f"- message 812: {REFUSAL}.", self.refusal(h.message(812, file()), tools=WITHOUT_TOOL))

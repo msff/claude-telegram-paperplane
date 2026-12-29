@@ -26,6 +26,7 @@ its whole process group. Each test name starts with the number of the rule it ch
 13  the worker gets no environment and cannot find the login that the server set after its own start
 14  what the worker writes to stderr stays out of the server's stderr and out of the results
 15  the real worker: text, pictures, a form, and the files that cannot be opened; the parser stays outside
+16  a page whose text the worker cut comes back as a part, however little of it is left after cleaning
 """
 import asyncio
 import json
@@ -205,6 +206,20 @@ class AnswerTest(Base):
             reading = self.answer(hello(), document(1_000_000), words(5), words(6), *more, END,
                                   ranges=[(5, None)], limit=2)
             self.assertEqual((list(reading.results), reading.end), ([5, 6], end))
+
+    def test_rule_16_a_text_the_worker_cut_is_never_reported_as_whole(self):
+        facts = {"name": "lease.pdf", "size": 1000, "message": "message 1", "form_fields": False,
+                 "call": {"chat_id": 1}}
+        for marks, header, notice in (
+                ((0, 1, 0), "text of pages 1-3 of 3 (page 2 only in part).", "Cut: page 2 was too long "),
+                ((1, 1, 0), "text of pages 1-3 of 3 (pages 1-2 only in part).", "Cut: pages 1-2 were too long ")):
+            pages = [words(page, cut=cut) for page, cut in enumerate(marks, 1)]
+            reading = self.answer(hello(), document(3), *pages, END)
+            answer = documents.compose_answer([(1, None)], reading.count, "text", reading.results, facts)
+            self.assertIn(header, answer.text)
+            self.assertIn(notice, answer.text)
+            self.assertIn("=== page 2 of 3: only the first 56 characters ===\n", answer.text)
+            self.assertIn("=== page 3 of 3 ===\n", answer.text)
 
     def test_rule_02_an_answer_that_breaks_the_protocol_ends_the_reading(self):
         start = (hello(), document(9), words(1))

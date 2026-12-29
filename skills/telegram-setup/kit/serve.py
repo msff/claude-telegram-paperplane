@@ -353,16 +353,16 @@ def media_info(rt, msg, viewable=True, readable=True):
 
     Built from the fetched message alone: nothing is downloaded or requested. With viewable,
     it says whether view_message_images can show the media; connectors without that tool
-    leave the flag out. With readable, a PDF also gets its file name and whether the document
-    tool can read it; no other media carries these two, and connectors without that tool leave
-    them out. A message that fails here gets no descriptor.
+    leave the flag out. With readable, a PDF is a "document" and also gets its file name and
+    whether the document tool can read it; no other media carries these, and on connectors
+    without that tool a PDF is "other". A message that fails here gets no descriptor.
     """
     try:
         found = _kind(rt, msg)
         if found is None:
             return None
         kind, obj = found
-        info = {"kind": kind}
+        info = {"kind": "other" if kind == "document" and not readable else kind}
         if kind == "photo":
             info["mime_type"] = "image/jpeg"
             stills = _stills(rt, obj.sizes)
@@ -402,8 +402,8 @@ def add_media_info(rt, allow=None):
     """Add media_info to the message records the read tools return, get_pinned_messages included.
 
     allow is the connector's tool set (None: no role trims it). The viewable flag, and any
-    mention of view_message_images, appear only where the connector has that tool; a PDF's
-    file_name and readable, and any mention of the document tool, only where it has that one.
+    mention of view_message_images, appear only where the connector has that tool; a PDF's own
+    kind, file_name and readable, and any mention of the document tool, only where it has that one.
 
     chigwell's list_messages, search_messages and get_message_context look message_to_dict up
     in their module each time they run, so replacing it there reaches them. register_extras

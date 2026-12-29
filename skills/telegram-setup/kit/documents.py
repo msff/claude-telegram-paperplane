@@ -23,7 +23,6 @@ picture is made. pdfworker is imported with the server on purpose: when an updat
 on disk, the server still knows which protocol its own code speaks.
 """
 import ctypes
-import itertools
 import json
 import os
 import re
@@ -46,6 +45,7 @@ DOC_BYTES = 20_000_000  # a document is downloaded whole, into memory, only up t
 TEXT_CHARS = 20_000     # page text per call: stays under Claude Code's 25,000-token stop in Cyrillic, too
 TEXT_PAGES = 20         # pages with text per call: as many as Claude Code's own PDF reading returns
 BLANK_PAGES = 200       # pages without readable text passed over per call: a long scan answers in one call, not fifteen
+RAW_CHARS = 2_000_000   # characters cleaned per call, 20 of the longest pages: an ordinary call ends far below it
 PAGE_IMAGES = 4         # page images per call: about as many as fit into the image tool's result size
 CALL_PAGES = {"text": TEXT_PAGES + BLANK_PAGES, "images": PAGE_IMAGES}  # pages one call asks the reader for
 READABLE_CHARS = 40     # letters and digits that make a page readable: a scanner app's watermark has fewer
@@ -68,6 +68,9 @@ INVISIBLE = re.compile(
     "\u061c\u200e\u200f\u202a-\u202e\u2066-\u206f"       # writing direction, and its deprecated controls
     "\u180b-\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef"    # variation selectors
     "\U000e0000-\U000e007f\ud800-\udfff]")               # tags, which can carry hidden text; lone surrogates
+MARKS = 30              # combining marks kept in a row: the Stream-Safe limit of UAX #15, more than any language needs
+MARK_RUN = re.compile(rb"[^\0]{%d,}" % (MARKS + 1))  # in the combining classes of a text, one byte per character
+PAIRED_MARKS = re.compile("[\u0f73\u0f75\u0f81]")   # combining class 0, and yet NFC takes each apart into two marks
 LIGATURES = {0xFB00: "ff", 0xFB01: "fi", 0xFB02: "fl", 0xFB03: "ffi", 0xFB04: "ffl", 0xFB05: "st", 0xFB06: "st"}
 BLANK_LINES = re.compile(r"\n(?:[^\S\n]*\n)+")
 # How the lines this module writes start: page lines, line one, and every notice in compose_answer.
@@ -128,21 +131,35 @@ def _split(request, count):
 def plan_pages(request, count, output):
     """The pages one call asks the reader for: the first CALL_PAGES[output] requested pages that exist.
 
-    compose_answer works from the same list, so a page without a result counts as not reached.
+    The worker picks them with the same function. compose_answer works from this list, so a page
+    without a result counts as not reached.
     """
-    pages = (p for first, last in _split(request, count)[0] for p in range(first, last + 1))
-    return list(itertools.islice(pages, CALL_PAGES[output]))
+    return list(pdfworker.pages_to_read(request, count, CALL_PAGES[output]))
+
+
+def _cut_marks(text):
+    """The text with at most MARKS combining marks in a row.
+
+    NFC takes quadratic time over a run, up to Python 3.13 at least: 2.5 seconds and more for 100,000 marks.
+    """
+    classes = bytes(map(unicodedata.combining, PAIRED_MARKS.sub("\u0301", text)))
+    parts, at = [], 0
+    for run in MARK_RUN.finditer(classes):
+        parts.append(text[at:run.start() + MARKS])
+        at = run.end()
+    return "".join(parts) + text[at:]
 
 
 def clean_text(raw):
     """One page's text as (cleaned text, number of characters removed).
 
     What is removed is invisible on the page: it can hide instructions, or show text in another
-    order than it is stored. NFC and not NFKC, which would turn 10² into 102. Lines that start
+    order than it is stored. Marks piled up beyond any real use go, too, because sorting them
+    would block the server. NFC and not NFKC, which would turn 10² into 102. Lines that start
     like this module's own are indented last, once nothing can move to the start of a line.
     """
     text = LINE_BREAK.sub("\n", raw.translate(HYPHENS))
-    kept = INVISIBLE.sub("", text)
+    kept = _cut_marks(INVISIBLE.sub("", text))
     removed = len(text) - len(kept)
     text = unicodedata.normalize("NFC", kept).translate(LIGATURES)
     text = BLANK_LINES.sub("\n\n", text).strip()
@@ -194,10 +211,10 @@ def _sort_pages(planned, results, stopped, crashed):
 
     Pages go into the answer in order until a cap is reached or no result is left. The first
     page is always dealt with, returned, cut or failed, so the printed call never repeats the
-    same request. ended says why reading stopped early, when it was not a cap.
+    same request. ended says why reading stopped early, when it was not a cap named in FITS.
     """
     groups = {name: [] for name in ("returned", "cut", "without_text", "failed")}
-    parts, why, used, removed, ended = [], {}, 0, 0, ""
+    parts, why, raw, used, removed, ended = [], {}, 0, 0, 0, ""
     for page in planned:
         if page not in results:
             # The page being read when the reader ended. One that merely ran out of a time that
@@ -216,6 +233,10 @@ def _sort_pages(planned, results, stopped, crashed):
         if kind == "image":
             groups["returned"].append(page)
             continue
+        raw += len(value)
+        if raw > RAW_CHARS:     # pages that hold hidden characters alone use up nothing else
+            ended = f"one call goes through up to {RAW_CHARS:,} characters, invisible ones included"
+            break
         text, hidden = clean_text(value)
         group, note = "returned", ""
         if sum(map(str.isalnum, text)) < READABLE_CHARS:
@@ -223,8 +244,9 @@ def _sort_pages(planned, results, stopped, crashed):
             if text:
                 note = f": almost no readable text (at most {BLANK_CHARS} characters shown)"
                 text = text[:BLANK_CHARS]
-        elif len(text) > TEXT_CHARS and not used:
-            group, note, text = "cut", f": only the first {TEXT_CHARS:,} characters", text[:TEXT_CHARS]
+        elif kind == "part" or (len(text) > TEXT_CHARS and not used):
+            text = text[:TEXT_CHARS]
+            group, note = "cut", f": only the first {len(text):,} characters"
         full = (len(groups["without_text"]) == BLANK_PAGES if group == "without_text"
                 else len(groups["returned"]) + len(groups["cut"]) == TEXT_PAGES)
         if full or used + len(text) > TEXT_CHARS:
@@ -280,8 +302,9 @@ def compose_answer(request, count, output, results, facts, stopped="", crashed=F
 
     request: ranges from parse_pages. count: the page count the file declares, at least 1.
     results: {page: (kind, value)} for the pages of plan_pages that the reader finished:
-      ("text", the raw text, "" for a page without any), ("image", anything), ("failed", the
-      reason as a clause) or ("unloadable", None) for a page the file does not deliver.
+      ("text", the raw text, "" for a page without any), ("part", the same for a page whose text
+      the reader cut), ("image", anything), ("failed", the reason as a clause) or ("unloadable",
+      None) for a page the file does not deliver.
       Pages missing from it were not reached.
     facts: name (sanitized), size in bytes, message (the message, chat, sender and date in
       words), form_fields, and call: the arguments every printed call repeats, chat_id first.
@@ -322,8 +345,9 @@ def compose_answer(request, count, output, results, facts, stopped="", crashed=F
         lines.append(f"Not read yet: {_named(later)} ({_some(left, 'page')}; {ended or FITS[output]}): "
                      f"to go on, call {', then '.join(follow_up)}.")
     if groups["cut"]:
-        lines.append(f"Cut: {_named(_ranges(groups['cut']))} is longer than the {TEXT_CHARS:,} characters one call "
-                     "returns; the rest of that page can only be read in Telegram.")
+        lines.append(f"Cut: {_named(_ranges(groups['cut']), ' was', ' were')} too long to return whole (one call "
+                     f"returns up to {TEXT_CHARS:,} characters of a page); the rest of "
+                     f"{'that page' if len(groups['cut']) == 1 else 'those pages'} can only be read in Telegram.")
     lines += _failures(why, groups, count, output, "" if crashed else stopped)
     if untried:
         lines.append(f"End of the file: it declares {_some(count, 'page')}, but no page tried in this call could be "
@@ -335,7 +359,7 @@ def compose_answer(request, count, output, results, facts, stopped="", crashed=F
         lines.append("Form fields: this PDF has form fields, and their values may be missing from the text; "
                      'output="images" shows the pages with them.')
     if removed:
-        lines.append(f"Removed: {_some(removed, 'control or invisible character')} from the text of these pages.")
+        lines.append(f"Removed: {_some(removed, 'control, invisible or surplus combining character')} from the text of these pages.")
 
     text = "\n".join(lines)
     if parts:
@@ -571,10 +595,9 @@ class _Answer:
             text = content[1:].decode()
         except UnicodeDecodeError:
             raise _Invalid from None
-        # The mark of a text that the worker cut is not passed on: compose_answer cuts such a page much earlier.
         if content[:1] not in (b"\0", b"\1") or len(text) > pdfworker.TEXT_LIMIT:
             raise _Invalid
-        self.results[number] = "text", text
+        self.results[number] = "part" if content[:1] == b"\1" else "text", text
 
     def picture(self, payload):
         number, content = self.next_page(payload)

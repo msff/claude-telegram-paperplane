@@ -2,17 +2,19 @@
 
 The parser tests run the real script's deploy command into a temporary folder, with
 stand-ins for git, uv and sw_vers first on PATH and a temporary HOME, so nothing is
-downloaded and no real install is touched. Rule 08 looks at a real deploy and runs only
+downloaded and no real install is touched. The connector's Python is a stand-in, too: it
+runs only the check whether the parser, here an empty package, loads. Rule 08 looks at a real deploy and runs only
 under the Python of one. Each parser test name starts with the number of the rule it checks:
 
  1  $PROGRAM names every script and requirements file of the kit, so a new file cannot be forgotten
  2  the requirements file pins one package to an exact version, with one sha256 per Mac architecture
  3  the install demands hashes, takes wheels only, resolves nothing and goes to its own folder
- 4  a parser at another version is replaced as a whole; one at the pinned version is left alone
+ 4  a parser at another version is replaced as a whole; one at the pinned version that loads is left alone
  5  a failed install does not stop setup, keeps the parser that was there and leaves no half-made folder
  6  deploy, which runs no health check, repeats the parser warning in its closing lines
  7  macOS 12 and older skip the install and say why
  8  a real deploy holds the pinned version, and the connector's own Python cannot import it by itself
+ 9  a parser at the pinned version that does not load is installed again, so that a repair does repair it
 """
 import importlib.util
 import os
@@ -38,13 +40,14 @@ esac
 FAKE_UV = """#!/bin/bash
 if [ "$1" = sync ]; then
   mkdir -p .venv/bin
-  printf '#!/bin/bash\\nexit 0\\n' > .venv/bin/python
+  printf '#!/bin/bash\\n[ "$1" != -I ] || exec "$REAL_PYTHON" "$@"\\n' > .venv/bin/python
   chmod +x .venv/bin/python
   exit 0
 fi
 printf '%s\\n' "$@" > "$FAKE_LOG"
 while [ $# -gt 0 ]; do [ "$1" = --target ] && target="$2"; shift; done
 mkdir -p "$target/pypdfium2"
+echo 'PYPDFIUM_INFO = "any"' > "$target/pypdfium2/__init__.py"
 [ -z "$FAKE_UV_FAILS" ] || { echo "no such wheel" >&2; exit 2; }
 mkdir "$target/pypdfium2-$FAKE_VERSION.dist-info"
 """
@@ -104,7 +107,8 @@ class ParserInstallTest(unittest.TestCase):
             self.log.unlink()
         pin = re.search(r'^PIN="(\w+)"', SETUP.read_text(), re.M).group(1)
         env = {"PATH": f"{self.root / 'bin'}:{os.environ['PATH']}", "HOME": str(self.root), "FAKE_LOG": str(self.log),
-               "FAKE_PIN": pin, "FAKE_VERSION": pinned_version(), "FAKE_UV_FAILS": fails, "FAKE_MACOS": macos}
+               "FAKE_PIN": pin, "FAKE_VERSION": pinned_version(), "FAKE_UV_FAILS": fails, "FAKE_MACOS": macos,
+               "REAL_PYTHON": sys.executable}
         done = subprocess.run(["bash", str(SETUP), "deploy", str(self.dest)], env=env, capture_output=True, text=True,
                               timeout=30)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -143,6 +147,19 @@ class ParserInstallTest(unittest.TestCase):
         self.deploy()
         self.assertFalse(self.log.exists(), "the parser was installed again")
         self.assertIn("marker", self.held())
+
+    def test_rule_09_a_parser_that_does_not_load_is_installed_again(self):
+        self.deploy()
+        code = self.parser / "pypdfium2" / "__init__.py"
+        for name, damage in (("a library for another processor", lambda: code.write_text("raise OSError('dlopen')")),
+                             ("a file is gone", code.unlink)):
+            with self.subTest(name):
+                damage()
+                (self.parser / "marker").touch()
+                output = self.deploy()
+                self.assertTrue(self.log.exists(), "the parser was not installed again")
+                self.assertEqual(self.held(), ["pypdfium2", f"pypdfium2-{pinned_version()}.dist-info"])
+                self.assertIn("✓ PDF parser ready", output)
 
     def test_rule_05_and_06_a_failed_install_is_reported_and_stops_nothing(self):
         self.hold("0.0.1")

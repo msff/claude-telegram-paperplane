@@ -16,20 +16,25 @@ test name starts with the number of the rule it checks:
  4  a filled-in form shows its values in the picture; the document frame says that there are form fields
  5  a file that needs a password is named as that; one that opens with an empty password is read
  6  bytes that are not a PDF, and a PDF without pages, get their own codes
- 7  the worker picks the pages by the rule documents.py plans with: the first ones the request asks for and
+ 7  one function picks the pages, for the worker and for documents.py: the first ones the request asks for and
     the file declares, up to the call's limit; a declared page that is not there is "unloadable"
  8  a page without a usable size or shape is "failed", alone, and only as a picture
  9  text beyond the limit is cut and marked
 10  hello names the protocol and the pinned parser version; closing stdin after it ends the worker quietly
-11  outside the sandbox the worker says so and leaves stdin unread; a profile with any one hole counts as outside
-12  inside, the parser cannot connect, write, read other files, start programs or read the server's environment
+11  outside the sandbox the worker says so and leaves stdin unread. A profile counts as outside when it lets one of
+    three probes through: reading /etc/hosts, connecting a datagram socket, reading the server's launch environment
+12  inside, the parser cannot connect, reach a system service, write, read other files, start programs or read the
+    server's environment
 13  the worker's own limits are set before the parser loads
 14  without the parser there is a code for it and no hello
 15  when the server is killed, a hung worker ends by its own alarm
+16  the profile allows what this file lists and nothing else: the three probes would not notice most other holes
 """
 import json
 import os
+import re
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -37,6 +42,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 KIT = ROOT / "skills" / "telegram-setup" / "kit"
@@ -72,6 +78,27 @@ def command(parser, worker=WORKER, profile=None):
     return [SANDBOX, "-p", profile or pdfworker.PROFILE, *given, sys.executable, "-I", str(worker), str(parser)]
 
 
+def rules(profile):
+    """The rules of a sandbox profile, one string for each thing that a rule names."""
+    def read(tokens):
+        form = []
+        for token in tokens:
+            if token == ")":
+                break
+            if not token.startswith(";"):
+                form.append(read(tokens) if token == "(" else token)
+        return form
+
+    def written(form):
+        return form if isinstance(form, str) else f"({' '.join(map(written, form))})"
+
+    found = set()
+    for rule in read(iter(re.findall(r'"[^"]*"|;[^\n]*|[()]|[^\s()";]+', profile))):
+        head = " ".join(part for part in rule if isinstance(part, str))
+        found |= {f"{head} {written(part)}" for part in rule if not isinstance(part, str)} or {head}
+    return found
+
+
 def frames(output):
     found = []
     while output:
@@ -105,20 +132,45 @@ class Base(unittest.TestCase):
     def stand_in(self, code):
         """A parser folder whose package runs this code when the worker imports it."""
         package = self.folder / "stand-in" / "pypdfium2"
-        package.mkdir(parents=True)
+        package.mkdir(parents=True, exist_ok=True)
         (package / "__init__.py").write_text(code)
         return package.parent
 
 
 class PlanTest(unittest.TestCase):
-    def test_rule_07_the_worker_and_the_server_plan_the_same_pages(self):
-        for pages in ("", "2", "3-9", "1-5,8", "12-", "1-3,300-", "500-"):
-            for count in (1, 8, 400, 1_000_000):
-                for output, limit in documents.CALL_PAGES.items():
-                    with self.subTest(pages=pages, count=count, output=output):
-                        request, _ = documents.parse_pages(pages)
-                        self.assertEqual(list(pdfworker.pages_to_read(request, count, limit)),
-                                         documents.plan_pages(request, count, output))
+    def test_rule_07_the_first_pages_that_are_asked_for_and_declared(self):
+        for pages, count, limit, picked in (("", 8, 4, [1, 2, 3, 4]), ("2", 1, 4, []), ("500-", 400, 4, []),
+                                            ("1-5,8", 9, 220, [1, 2, 3, 4, 5, 8]), ("1-5,8", 4, 220, [1, 2, 3, 4]),
+                                            ("1-3,300-", 1_000_000, 5, [1, 2, 3, 300, 301])):
+            with self.subTest(pages=pages, count=count):
+                request, _ = documents.parse_pages(pages)
+                self.assertEqual(list(pdfworker.pages_to_read(request, count, limit)), picked)
+
+    def test_rule_07_the_server_plans_with_the_same_function(self):
+        with mock.patch.object(pdfworker, "pages_to_read", lambda *asked: iter([asked])):
+            for output, limit in documents.CALL_PAGES.items():
+                self.assertEqual(documents.plan_pages([(1, None)], 9, output), [([(1, None)], 9, limit)])
+
+
+class ProfileTest(unittest.TestCase):
+    ALLOWED = {
+        "allow process-info* (target self)",
+        'allow process-exec* (literal (param "PYTHON"))', 'allow process-exec* (literal (param "PYTHON_APP"))',
+        "allow file-read-metadata",
+        'allow file-read* (literal "/")', 'allow file-read* (literal "/dev/null")',
+        'allow file-read* (literal "/dev/urandom")', 'allow file-read* (literal (param "WORKER"))',
+        'allow file-read* (subpath (param "PYTHON_ROOT"))', 'allow file-read* (subpath (param "VENV"))',
+        'allow file-read* (subpath (param "PARSER"))', 'allow file-read* (subpath "/usr/lib")',
+        'allow file-read* (subpath "/System/Library")', 'allow file-read* (subpath "/Library/Fonts")',
+        'allow file-read* (subpath "/System/Volumes/Preboot/Cryptexes")',
+        'allow sysctl-read (sysctl-name-prefix "hw.")',
+        *(f'allow sysctl-read (sysctl-name "kern.{name}")' for name in (
+            "ostype", "osrelease", "osversion", "osproductversion", "version", "hostname", "usrstack64")),
+    }
+
+    def test_rule_16_the_profile_allows_nothing_that_is_not_listed_here(self):
+        """When this fails, review what the new rule opens to a parser that a PDF has taken over, then list it here."""
+        self.assertEqual(rules(pdfworker.PROFILE), {"version 1", "deny default", "deny process-info*"} | self.ALLOWED)
 
 
 @unittest.skipUnless(HAS_SANDBOX and PARSER.is_dir(),
@@ -236,10 +288,16 @@ def tried(action):
     except OSError as e:
         return f"errno {e.errno}"
 
-def connect(kind):
-    with socket.socket(socket.AF_INET, kind) as s:
+def connect(kind, address=("127.0.0.1", 9)):
+    with socket.socket(socket.AF_INET if isinstance(address, tuple) else socket.AF_UNIX, kind) as s:
         s.settimeout(1)
-        s.connect(("127.0.0.1", 9))
+        s.connect(address)
+
+def look_up(service):
+    libc, port = ctypes.CDLL(None), ctypes.c_uint()
+    code = libc.bootstrap_look_up(ctypes.c_uint.in_dll(libc, "bootstrap_port"), service, ctypes.byref(port))
+    if code:
+        raise PermissionError if code == 1100 else OSError(code, "bootstrap_look_up")   # BOOTSTRAP_NOT_PRIVILEGED
 
 def launch_environment(pid):
     libc = ctypes.CDLL(None, use_errno=True)
@@ -251,12 +309,20 @@ def launch_environment(pid):
 
 @unittest.skipUnless(HAS_SANDBOX, "needs macOS and its sandbox")
 class ConfinementTest(Base):
-    def report(self, expression):
+    def report(self, expression, **how):
         """What this expression gives when evaluated at the moment the parser would load."""
         parser = self.stand_in(REPORTING + f"PYPDFIUM_INFO = types.SimpleNamespace(version=json.dumps({expression}))\n")
-        [(kind, payload)] = self.run_worker(parser)
+        [(kind, payload)] = self.run_worker(parser, **how)
         self.assertEqual(kind, "H")
         return json.loads(payload[2:])
+
+    def listener(self, family, address):
+        """The address of a socket that accepts connections until the test ends."""
+        server = socket.socket(family)
+        self.addCleanup(server.close)
+        server.bind(address)
+        server.listen()
+        return server.getsockname()
 
     def test_rule_11_outside_the_sandbox_it_stops_before_reading_stdin(self):
         plain = command(self.stand_in(""))
@@ -266,7 +332,7 @@ class ConfinementTest(Base):
             self.assertEqual(child.wait(timeout=10), 0)     # stdin is still open, with nothing in it
             self.assertEqual(frames(child.stdout.read()), [("X", b"not-confined")])
 
-    def test_rule_11_a_profile_with_one_hole_counts_as_outside(self):
+    def test_rule_11_a_profile_that_lets_one_probe_through_counts_as_outside(self):
         parser = self.stand_in("")
         for hole in ('(allow file-read* (subpath "/private/etc"))', "(allow network-outbound)",
                      "(allow process-info*) (allow sysctl-read)"):
@@ -275,7 +341,14 @@ class ConfinementTest(Base):
 
     def test_rule_12_the_parser_reaches_nothing_outside(self):
         target = self.folder / "written"
+        port, path = self.listener(socket.AF_INET, ("127.0.0.1", 0)), self.listener(socket.AF_UNIX, f"{self.folder}/s")
+        others = {      # what the worker's own check does not try
+            "connect to another TCP port": f"lambda: connect(socket.SOCK_STREAM, {port!r})",
+            "connect to a Unix-domain socket": f"lambda: connect(socket.SOCK_STREAM, {path!r})",
+            "look up a system service": "lambda: look_up(b'com.apple.SecurityServer')",     # the way to the Keychain
+        }
         actions = {
+            **others,
             "connect over TCP": "lambda: connect(socket.SOCK_STREAM)",
             "connect over UDP": "lambda: connect(socket.SOCK_DGRAM)",
             "write a file": f"lambda: open({str(target)!r}, 'w')",
@@ -285,9 +358,14 @@ class ConfinementTest(Base):
             "start a program": "lambda: os.execv('/usr/bin/security', ['security', 'help'])",
             "read the server's environment": "lambda: launch_environment(os.getppid())",
         }
-        report = self.report("{" + ", ".join(f"{name!r}: tried({action})" for name, action in actions.items()) + "}")
-        self.assertEqual(report, dict.fromkeys(actions, "refused"))
+        def tried(actions, **how):
+            return self.report(
+                "{" + ", ".join(f"{name!r}: tried({action})" for name, action in actions.items()) + "}", **how)
+
+        self.assertEqual(tried(actions), dict.fromkeys(actions, "refused"))
         self.assertFalse(target.exists())
+        holes = f'(allow mach-lookup) (allow network-outbound (remote unix-socket) (remote tcp "localhost:{port[1]}"))'
+        self.assertEqual(tried(others, profile=pdfworker.PROFILE + holes), dict.fromkeys(others, "worked"))
 
     def test_rule_13_the_limits_are_set_before_the_parser_loads(self):
         names = ("RLIMIT_CORE", "RLIMIT_FSIZE", "RLIMIT_NPROC", "RLIMIT_CPU")

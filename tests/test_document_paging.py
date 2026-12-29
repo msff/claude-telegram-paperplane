@@ -23,11 +23,15 @@ number to that page's result. Each test name starts with the number of the rule 
 13  document text cannot start a line the way the tool's own lines start
 14  line two says where the text comes from; form fields and removed characters are reported
 15  an image answer has a header and one label per picture, and its follow-up asks for images
+16  crafted text cannot block the server: a run of combining marks is cut before NFC sorts it, and one call
+    goes through a limited number of characters, also when next to nothing is left of them
 """
 import ast
 import random
 import re
 import sys
+import time
+import unicodedata
 import unittest
 from pathlib import Path
 
@@ -387,7 +391,7 @@ def some_request(rng, count):
 
 def some_book(rng, output):
     kinds = {"text": [lambda: text(rng.choice((90, 3_000, 9_000, 26_000))), lambda: EMPTY,
-                      lambda: ("text", "Scanned by ScanApp")],
+                      lambda: ("text", "Scanned by ScanApp"), lambda: ("part", prose(3_000))],
              "images": [lambda: IMAGE]}[output] + [lambda: ("failed", "too narrow"), lambda: LOST]
     pages = {}
     return lambda page: pages.setdefault(page, rng.choice(kinds)())
@@ -437,6 +441,17 @@ class InvariantTest(unittest.TestCase):
                 loadable = lambda p, book=book: ("failed", "too narrow") if book(p) == LOST else book(p)  # noqa: E731
                 dealt = self.walk("", 90, output, loadable, crash_on={1, 2, 40, 90})
                 self.assertEqual(dealt, list(range(1, 91)))
+
+    def test_rule_16_pages_of_hidden_characters_take_several_calls(self):
+        book = lambda p: ("text", "\u2028\u200b" * 50_000)  # noqa: E731  as long as the reader lets a page get
+        begun = time.perf_counter()
+        answer = ask("", count=220, book=book)
+        self.assertLess(time.perf_counter() - begun, 2)
+        pages = documents.RAW_CHARS // 100_000
+        self.assertEqual(answer.pages["without_text"], [(1, pages)])
+        self.assertIn("characters, invisible ones included", line(answer, "Not read yet:"))
+        self.assertEqual(rest(answer), f"{pages + 1}-")
+        self.assertEqual(self.walk("", 2 * pages + 5, "text", book), list(range(1, 2 * pages + 6)))
 
     def test_rule_11_a_rest_that_outgrows_the_argument_limit_is_printed_as_two_calls(self):
         pages = "9-99," + ",".join(str(p) for p in range(101, 199, 2))
@@ -493,6 +508,23 @@ class CleaningTest(unittest.TestCase):
     def test_rule_12_runs_of_blank_lines_collapse_and_the_edges_are_trimmed(self):
         self.check("\r\n\r\na\r\n\r\nb\r\n \r\n\t\r\n\r\nc\r\n", "a\n\nb\n\nc")
         self.check(" \r\n \r\n", "")
+
+    def test_rule_16_a_long_run_of_marks_is_cut_to_thirty_in_no_time(self):
+        # U+0F73 counts as a letter by its combining class, and still decomposes into two marks.
+        for marks, left in (("\u0301\u0316", 30), ("\u0301\u200b\u0316\u200b", 30), ("\u0f73", 60)):
+            with self.subTest(ascii(marks)):
+                run = (marks * 100_000)[:100_000]
+                begun = time.perf_counter()
+                cleaned, removed = documents.clean_text("a" + run + "b")
+                self.assertLess(time.perf_counter() - begun, 1)
+                self.assertEqual((cleaned[0] in "aá", cleaned[-1]), (True, "b"))
+                self.assertLessEqual(sum(map(bool, map(unicodedata.combining, cleaned))), left)
+                self.assertEqual(removed, 100_000 - 30)
+
+    def test_rule_16_ordinary_marks_are_all_kept(self):
+        for kept in ("Hợp đồng thuê nhà, tiền đặt cọc", "Договор на первый этаж", "a" + "\u0316" * 29 + "b"):
+            self.check(unicodedata.normalize("NFD", kept), kept)
+        self.check("e" + "\u0316" * 30 + "f", "e" + "\u0316" * 30 + "f")
 
 
 class ForgeryTest(unittest.TestCase):
@@ -551,9 +583,9 @@ class HeaderTest(unittest.TestCase):
 
     def test_rule_14_removed_characters_of_the_returned_pages_are_counted(self):
         answer = ask("1-3", book=lambda p: ("text", "\u200b" * p + prose(9_000)))  # page 3 does not fit
-        self.assertTrue(line(answer, "Removed: 3 control or invisible characters "))
+        self.assertTrue(line(answer, "Removed: 3 control, invisible or surplus combining characters "))
         self.assertTrue(line(ask("1", book=lambda p: ("text", "\u200b" + prose())),
-                             "Removed: 1 control or invisible character "))
+                             "Removed: 1 control, invisible or surplus combining character "))
         self.assertEqual(line(ask(), "Removed:"), "")
 
     def test_rule_14_the_hints_stand_before_the_text(self):

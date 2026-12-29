@@ -31,12 +31,16 @@ helper() { "$PY" "$DEST/tgsetup.py" "$@"; }
 PROGRAM="setup.sh launch.sh serve.py bridge.py guard.py connectors.py documents.py pdfworker.py tgsetup.py pdf-requirements.txt"
 
 # The PDF parser goes into a folder of its own, not into the connector's Python: only the
-# sandboxed worker may load it, and uv sync would remove it from there. The folder is
-# replaced only by a complete install, so a failed repair keeps a parser that works.
+# sandboxed worker may open a PDF with it, and uv sync would remove it from there. The pinned
+# version is left alone only if it loads: files can get damaged, and a move to a Mac with
+# another processor leaves the wrong library. The folder is replaced only by a complete
+# install, so a failed repair keeps a parser that works.
 install_parser() {
   local want
   want="$(sed -n 's/^pypdfium2==\([^ ]*\).*/\1/p' "$DEST/pdf-requirements.txt")"
-  [ ! -d "$DEST/pdf-parser/pypdfium2-$want.dist-info" ] || return 0
+  if [ -d "$DEST/pdf-parser/pypdfium2-$want.dist-info" ] && "$PY" -I -B -c \
+      'import sys; sys.path.insert(0, sys.argv[1]); from pypdfium2 import PYPDFIUM_INFO' "$DEST/pdf-parser" 2>/dev/null
+  then return 0; fi
   rm -rf "$DEST/pdf-parser.new"
   if "$UV" pip install --quiet --python "$PY" --target "$DEST/pdf-parser.new" --require-hashes \
       --only-binary :all: --no-deps -r "$DEST/pdf-requirements.txt"; then

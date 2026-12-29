@@ -29,7 +29,7 @@ Two blocks, each a 4-byte length and that many bytes. All integers here are big-
   1. JSON: {"pages": [[first, last], ...], "limit": 220, "edge": null}
      pages  ascending ranges that do not overlap; page 1 is the first, both ends count, and a
             last of null means up to the end. The worker reads the first `limit` of these pages
-            that the file declares, by the same rule as plan_pages in documents.py.
+            that the file declares: pages_to_read picks them, here and in the server.
      edge   null for text, else the pixels that the long edge of each page picture gets.
   2. The PDF.
 
@@ -81,8 +81,9 @@ TEXT_LIMIT = 100_000    # characters per page: five times what one answer holds,
 MAX_ASPECT = 5          # a page longer than 1:5 gives a strip too thin to read
 KERN_PROCARGS2 = 49     # sysctl: a process's arguments and the environment it was started with
 
-# Everything is refused unless listed. The self-check below depends on what is not listed:
-# network, files elsewhere, other processes. Adding any of those stops PDF reading.
+# Everything is refused unless listed. On every start confined() tries three things: to read a file
+# outside, to connect a socket, to read the server's launch environment. It does not notice any other
+# hole, so tests/test_pdfworker.py lists every rule that may stand here: review a new one first.
 PROFILE = """
 (version 1)
 (deny default)
@@ -163,10 +164,11 @@ def read_server_environment():
 
 
 def confined():
-    """Whether the sandbox refuses what it must, tried from the inside on every start.
+    """Whether the sandbox refuses the three things tried here, from the inside, on every start.
 
-    Only "not permitted" counts as refused: any other outcome means that the attempt got
-    past the sandbox and failed, if at all, for a reason of its own.
+    That shows that a sandbox is there and works, not that its profile has no other hole. Only
+    "not permitted" counts as refused: any other outcome means that the attempt got past the
+    sandbox and failed, if at all, for a reason of its own.
     """
     for attempt in (read_outside, connect, read_server_environment):
         try:
