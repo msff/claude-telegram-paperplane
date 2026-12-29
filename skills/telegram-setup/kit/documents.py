@@ -1,4 +1,4 @@
-"""Read a PDF attached to a Telegram message: which pages one call reads, and how it answers.
+"""Read a PDF attached to a Telegram message: which pages one call reads, how the reader runs, how it answers.
 
 A client cuts off or refuses an answer that is too long, so a longer document takes several
 calls. Nothing is kept between them: every answer prints the complete call that reads the
@@ -8,14 +8,32 @@ pages came back out of how many, so a part never looks like the whole.
 The document is untrusted. Its text is cleaned here, in the server, whatever the reader sent,
 and none of its lines can start the way this tool's own lines start.
 
-Everything here works on plain data. Page ranges are (first, last) pairs; last is None for an
-open end. Top-level imports stay standard-library only, like serve.py's.
+No PDF is parsed in this process, which holds the Telegram login. pdfworker.py does that in a
+sandboxed process of its own, one for each reading. The second half of this file starts it,
+keeps it within its limits, checks every frame it sends and always ends it: preflight says
+whether PDFs can be read here at all, read_document reads one.
+
+Page ranges are (first, last) pairs; last is None for an open end. Top-level imports stay
+standard-library only, like serve.py's. pdfworker is imported with the server on purpose: when
+an update replaces it on disk, the server still knows which protocol its own code speaks.
 """
+import ctypes
 import itertools
 import json
+import os
 import re
+import selectors
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
 import unicodedata
 from collections import namedtuple
+from pathlib import Path
+
+import pdfworker
 
 TOOL = "read_message_document"
 
@@ -324,3 +342,378 @@ def _groups(groups, later=(), outside=()):
     """The page groups of an Answer, each as ranges. Pages behind a false page count are outside, too."""
     named = {name: _ranges(groups.get(name, ())) for name in ("returned", "cut", "without_text", "failed")}
     return {**named, "later": list(later), "outside": list(outside)}
+
+
+# --- Running the reader ---
+
+HELLO_SECONDS = 5           # a worker that starts at all says hello within a fraction of a second
+MEMORY_BYTES = 768 << 20    # the worker's memory: four pages scanned at 600 dpi in colour take 130 MB
+POLL_SECONDS = 0.01         # between two looks at the memory: the fastest growth goes some 50 MB past the limit
+CHUNK = 1 << 16             # moved through a pipe at a time: the most that a macOS pipe holds
+STDERR_BYTES = 16 << 10     # kept of the worker's stderr, only to tell two failed starts apart
+HELLO_BYTES = 2 + 40        # the protocol number and the parser's version
+CODE_BYTES = 20             # more than any code in a frame has
+VERSION = re.compile(r"[0-9A-Za-z.+!-]+")
+PIN = re.compile(r"^pypdfium2==(\S+)", re.M)
+
+# Where the reader's parts are. python, prefix and base_prefix are those of the Python that runs
+# this server: the venv's own path, because the Python behind it would not be the venv's.
+Paths = namedtuple("Paths", "sandbox python prefix base_prefix worker parser requirements")
+HERE = Path(__file__).resolve().parent
+PATHS = Paths("/usr/bin/sandbox-exec", sys.executable, sys.prefix, sys.base_prefix,
+              HERE / "pdfworker.py", HERE / "pdf-parser", HERE / "pdf-requirements.txt")
+
+# How a start of the worker went. state: "works" or a key of NOT_STARTED. version: the parser's,
+# where the worker named one. reason: a clause. remedy: sentences, or "" when nothing helps.
+# fixable: the user can put it right on this Mac.
+Start = namedtuple("Start", "state version reason remedy fixable")
+
+SETUP_AGAIN = "Run setup.sh again."
+NEWER_PLUGIN = "Look for a newer version of this plugin."
+NOT_STARTED = {     # state: (reason, remedy, fixable)
+    "no-sandbox": ("macOS did not start the sandbox that PDFs are read in", NEWER_PLUGIN, False),
+    "nested": ("this connector was started inside another sandbox, and macOS does not allow one within another",
+               "Turn hosting on with setup.sh host on: macOS itself then starts the connector. The health check in "
+               "Terminal may pass all the same, because the limit comes from the program that started this connector.",
+               False),
+    "no-python": ("the Python that reads PDFs is missing or may not start", SETUP_AGAIN, True),
+    "not-confined": ("the sandbox that PDFs are read in lets through what it must hold back", NEWER_PLUGIN, False),
+    "no-parser": ("the PDF parser is missing or does not load", SETUP_AGAIN, True),
+    "old-macos": ("the PDF parser needs macOS 13 or newer", "", False),
+    "other-parser": ("the installed PDF parser is version {}, and this plugin works with {}", SETUP_AGAIN, True),
+    "updated": ("Telegram for Claude was updated while Claude was running",
+                "Quit Claude with ⌘Q and reopen it.", True),
+    "no-start": ("the PDF reader {}", NEWER_PLUGIN, False),
+}
+
+# What came of one PDF. start: how the worker started; unless its state is "works", nothing was read.
+# count: the pages the file declares, or None when it was not opened. form_fields: it has some.
+# results: for compose_answer; a picture is ("image", (width, height, RGB rows without padding)).
+# end: "" when every page asked for was dealt with, else "not-started", the worker's code for a file
+# that does not open ("password", "not-a-pdf", "no-pages"), or a key of EARLY. stopped and crashed:
+# what compose_answer wants to know about an early end.
+Reading = namedtuple("Reading", "start count form_fields results end stopped crashed")
+
+EARLY = {   # end: (stopped, crashed)
+    "time": ("the time for one call ran out", False),
+    "memory": ("reading it took more memory than the PDF reader may use", True),
+    "cpu": ("reading it took more computing time than the PDF reader may use", True),
+    "crash": ("the PDF reader crashed on it", True),
+    "invalid": ("the PDF reader gave an invalid answer", True),
+}
+NO_TEXT, NOT_DRAWN = "the PDF parser could not take its text out", "the PDF parser could not draw it"
+
+_passed = {}    # paths: Start. Only starts that worked: after a repair PDFs work without restarting Claude
+
+
+async def preflight(paths=PATHS):
+    """Whether PDFs can be read here, as a Start. It runs the worker without a document."""
+    if paths not in _passed:
+        reading = await _supervised(_Worker(paths, _Answer(paths.requirements), b"", HELLO_SECONDS))
+        if reading.start.state != "works":
+            return reading.start
+        _passed[paths] = reading.start
+    return _passed[paths]
+
+
+async def read_document(data, ranges, limit, edge, seconds, paths=PATHS):
+    """Read one PDF, as a Reading.
+
+    data: the file. ranges: from parse_pages. limit: CALL_PAGES[output]. edge: None for text, else
+    the pixels of each picture's long side. seconds: the time left for this, at least HELLO_SECONDS;
+    the worker gets no more than its own limit in any case.
+    """
+    request = json.dumps({"pages": ranges, "limit": limit, "edge": edge}).encode()
+    request = b"".join(struct.pack(">I", len(part)) + part for part in (request, data))
+    return await _supervised(_Worker(paths, _Answer(paths.requirements, (ranges, limit, edge)), request, seconds))
+
+
+async def _supervised(worker):
+    """Run the worker in a thread of its own. However this ends, a cancelled call included, the worker is killed.
+
+    Not in asyncio's shared threads: the server's name lookups need those, and a queue there would
+    use up the worker's time. The cleanup awaits nothing: after a cancel by the client the next
+    await is cancelled, too.
+    """
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    thread = ThreadPoolExecutor(1)
+    try:
+        return await asyncio.get_running_loop().run_in_executor(thread, worker.run)
+    finally:
+        worker.stop()
+        thread.shutdown(wait=False)
+
+
+def _not_started(state, *details, version=""):
+    if state == "no-parser":
+        import platform
+        release = platform.mac_ver()[0].split(".")[0]
+        if release.isdigit() and int(release) < 13:
+            state = "old-macos"     # setup.sh does not install the parser there
+    reason, remedy, fixable = NOT_STARTED[state]
+    return Start(state, version, reason.format(*details), remedy, fixable)
+
+
+def _command(paths):
+    """The start command that pdfworker.py describes."""
+    python, base = os.path.realpath(paths.python), os.path.realpath(paths.base_prefix)
+    app = os.path.join(base, "Resources/Python.app/Contents/MacOS/Python")
+    names = {"PYTHON": python, "PYTHON_ROOT": base, "PYTHON_APP": app if os.path.exists(app) else python,
+             "VENV": os.path.realpath(paths.prefix), "WORKER": os.path.realpath(paths.worker),
+             "PARSER": os.path.realpath(paths.parser)}
+    given = [part for name, value in names.items() for part in ("-D", f"{name}={value}")]
+    return [str(part) for part in (paths.sandbox, "-p", pdfworker.PROFILE, *given,
+                                   paths.python, "-I", paths.worker, paths.parser)]
+
+
+def _footprint(pid):
+    """The memory a process uses in bytes, compressed memory included; 0 once it has ended."""
+    usage = ctypes.create_string_buffer(96)     # struct rusage_info_v0; ri_phys_footprint is at 72
+    ctypes.CDLL(None).proc_pid_rusage(pid, 0, usage)
+    return struct.unpack_from("=Q", usage, 72)[0]
+
+
+class _Invalid(Exception):
+    """The worker sent something that its protocol does not allow. Carries none of it."""
+
+
+class _Answer:
+    """The worker's answer, checked frame by frame before anything is used.
+
+    It is untrusted: a hostile PDF may have taken the worker over. A length is checked before its
+    bytes are waited for, and pages must come exactly in the order in which the worker has to
+    pick them, so the page being read is known when the answer breaks off.
+    """
+
+    def __init__(self, requirements, request=None):
+        self.requirements, self.request = requirements, request
+        self.start, self.count, self.form_fields, self.results, self.refused = None, None, False, {}, ""
+        self.done = False
+        self.buffer, self.pages = bytearray(), None
+        # The frames that may come next: the longest payload of each, and what takes it.
+        self.expected = {b"H": (HELLO_BYTES, self.hello), b"X": (CODE_BYTES, self.gave_up)}
+
+    def feed(self, data):
+        self.buffer += data
+        while not self.done and len(self.buffer) >= 5:
+            kind, length = struct.unpack_from(">cI", self.buffer)
+            longest, take = self.expected.get(kind, (-1, None))
+            if length > longest:
+                raise _Invalid
+            if len(self.buffer) < 5 + length:
+                return
+            payload = bytes(self.buffer[5:5 + length])
+            del self.buffer[:5 + length]
+            take(payload)
+
+    def hello(self, payload):
+        version = payload[2:].decode("ascii", "replace")
+        if int.from_bytes(payload[:2], "big") != pdfworker.PROTOCOL:
+            self.start = _not_started("updated")
+        elif not VERSION.fullmatch(version):
+            raise _Invalid
+        else:
+            pin = self.pinned()
+            self.start = (Start("works", version, "", "", False) if version == pin
+                          else _not_started("other-parser", version, pin or "another one", version=version))
+        self.done = self.start.state != "works" or not self.request
+        self.expected = {b"D": (5, self.document), b"X": (CODE_BYTES, self.gave_up)}
+
+    def pinned(self):
+        """The parser version that setup.sh installs, read now: an update can change it under a running server."""
+        try:
+            found = PIN.search(Path(self.requirements).read_text())
+        except OSError:
+            return None
+        return found and found[1]
+
+    def gave_up(self, payload):
+        code = payload.decode("ascii", "replace")
+        if code not in (("password", "not-a-pdf", "no-pages") if self.start else ("not-confined", "no-parser")):
+            raise _Invalid
+        if self.start:
+            self.refused = code
+        else:
+            self.start = _not_started(code)
+        self.done = True
+
+    def document(self, payload):
+        if len(payload) != 5:
+            raise _Invalid
+        count, form_fields = struct.unpack(">IB", payload)
+        if not 0 < count < 10 ** PAGES_DIGITS or form_fields > 1:
+            raise _Invalid
+        self.count, self.form_fields = count, form_fields == 1
+        ranges, limit, edge = self.request
+        self.pages = pdfworker.pages_to_read(ranges, count, limit)
+        content = ({b"P": (8 + 3 * edge * edge, self.picture)} if edge
+                   else {b"T": (5 + 4 * pdfworker.TEXT_LIMIT, self.text)})
+        self.expected = {**content, b"F": (4 + CODE_BYTES, self.failure), b"E": (0, self.end)}
+
+    def next_page(self, payload):
+        """The page number that a frame starts with, and the rest of the frame."""
+        number = int.from_bytes(payload[:4], "big")
+        if len(payload) < 4 or number != next(self.pages, None):
+            raise _Invalid
+        return number, payload[4:]
+
+    def text(self, payload):
+        number, content = self.next_page(payload)
+        try:
+            text = content[1:].decode()
+        except UnicodeDecodeError:
+            raise _Invalid from None
+        # The mark of a text that the worker cut is not passed on: compose_answer cuts such a page much earlier.
+        if content[:1] not in (b"\0", b"\1") or len(text) > pdfworker.TEXT_LIMIT:
+            raise _Invalid
+        self.results[number] = "text", text
+
+    def picture(self, payload):
+        number, content = self.next_page(payload)
+        if len(content) < 4:
+            raise _Invalid
+        (width, height), edge = struct.unpack_from(">HH", content), self.request[2]
+        if not (0 < width <= edge and 0 < height <= edge and len(content) == 4 + width * height * 3):
+            raise _Invalid
+        self.results[number] = "image", (width, height, content[4:])
+
+    def failure(self, payload):
+        number, code = self.next_page(payload)
+        if code not in (b"unloadable", b"failed"):
+            raise _Invalid
+        self.results[number] = (("unloadable", None) if code == b"unloadable"
+                                else ("failed", NOT_DRAWN if self.request[2] else NO_TEXT))
+
+    def end(self, _):
+        if next(self.pages, None) is not None:
+            raise _Invalid
+        self.done = True
+
+
+class _Worker:
+    """One worker process. run() belongs in a thread of its own; stop() can be called from anywhere.
+
+    The thread moves the bytes, watches the clock and looks at the memory. On the event loop all
+    three would pause whenever another tool blocks it, and a hostile file needs less than that.
+    """
+
+    def __init__(self, paths, answer, request, seconds):
+        self.paths, self.answer, self.request = paths, answer, memoryview(request)
+        began = time.monotonic()
+        self.hello_seconds = min(seconds, HELLO_SECONDS)
+        self.hello_by, self.end_by = began + self.hello_seconds, began + min(seconds, pdfworker.WALL_SECONDS)
+        self.child, self.stopped, self.stderr = None, False, b""
+        self.lock = threading.Lock()
+
+    def stop(self):
+        """Kill the worker with its process group, without waiting for anything."""
+        self.stopped = True     # a worker that is only being started now is killed by run()
+        with self.lock:
+            if self.child and self.child.returncode is None:
+                try:
+                    os.killpg(self.child.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass    # it has ended and only waits to be collected
+
+    def exit_code(self):
+        with self.lock:     # collecting it frees its process ID, which stop() must not hit afterwards
+            return self.child.poll()
+
+    def run(self):
+        """Start the worker and stay with it to its end; what came of it, as a Reading."""
+        try:
+            self.child = subprocess.Popen(_command(self.paths), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, bufsize=0, env={}, cwd="/", start_new_session=True)
+        except FileNotFoundError:
+            return self.reading(_not_started("no-sandbox"))
+        except OSError as e:
+            return self.reading(_not_started("no-start", f"could not be started ({e.strerror})"))
+        try:
+            how = self.watch()
+        except _Invalid:
+            how = "invalid"
+        finally:
+            self.stop()
+            while self.exit_code() is None:
+                time.sleep(0.001)
+            for pipe in (self.child.stdin, self.child.stdout, self.child.stderr):
+                pipe.close()
+        return self.reading(self.answer.start or self.failed_start(how), how)
+
+    def reading(self, start, how=None):
+        answer = self.answer
+        if start.state != "works":
+            end = "not-started"
+        elif answer.done:
+            end = answer.refused
+        elif how in EARLY:
+            end = how
+        else:
+            end = "cpu" if how == -signal.SIGXCPU else "crash"
+        return Reading(start, answer.count, answer.form_fields, answer.results, end, *EARLY.get(end, ("", False)))
+
+    def failed_start(self, how):
+        """The Start of a worker that ended without a hello frame. how: what watch returned."""
+        if how == 65:
+            return _not_started("no-sandbox")
+        if how == 71 and b"sandbox_apply" in self.stderr:
+            return _not_started("nested")
+        if how == 71 and b"execvp" in self.stderr:
+            return _not_started("no-python")
+        if how == "time":
+            what = f"did not answer within {self.hello_seconds:g} seconds"
+        elif how == "memory":
+            what = "took too much memory before it was ready"
+        elif how == "invalid":
+            what = "gave an invalid answer before it was ready"
+        elif how is not None and how < 0:
+            what = f"was ended by signal {-how} ({signal.Signals(-how).name}) before it was ready"
+        else:
+            what = f"ended with exit code {how} before it was ready"
+        return _not_started("no-start", what)
+
+    def watch(self):
+        """Pass the bytes on until the answer is complete, a limit is reached or the worker has ended.
+
+        Returns None, a key of EARLY, or the exit code.
+        """
+        child, answer = self.child, self.answer
+        with selectors.PollSelector() as pipes:
+            for pipe, event in ((child.stdin, selectors.EVENT_WRITE), (child.stdout, selectors.EVENT_READ),
+                                (child.stderr, selectors.EVENT_READ)):
+                os.set_blocking(pipe.fileno(), False)
+                pipes.register(pipe, event)
+            while not self.stopped:
+                code = self.exit_code()     # before reading: all that an ended worker has said is in the pipes by now
+                ready = pipes.select(POLL_SECONDS if code is None else 0)
+                for key, _ in ready:
+                    if not (self.send(key.fd) if key.fileobj is child.stdin else self.receive(key.fd, key.fileobj)):
+                        pipes.unregister(key.fileobj)
+                        key.fileobj.close()
+                if answer.done:
+                    return None
+                if code is not None and not ready:
+                    return code
+                if time.monotonic() > (self.end_by if answer.start else self.hello_by):
+                    return "time"
+                if _footprint(child.pid) > MEMORY_BYTES:
+                    return "memory"
+        return None
+
+    def send(self, pipe):
+        """Write a part of the request; False once there is nothing more to write or nobody to read it."""
+        try:
+            self.request = self.request[os.write(pipe, self.request[:CHUNK]):]
+        except BrokenPipeError:
+            return False    # it ended early: its frames and its exit code say why
+        return len(self.request) > 0
+
+    def receive(self, pipe, source):
+        """Take what the worker wrote; False at the end of the pipe."""
+        data = os.read(pipe, CHUNK)
+        if source is self.child.stdout:
+            self.answer.feed(data)
+        else:
+            self.stderr += data[:STDERR_BYTES - len(self.stderr)]   # the rest is dropped, so that it never blocks
+        return len(data) > 0
