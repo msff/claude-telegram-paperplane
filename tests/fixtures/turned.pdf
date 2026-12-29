@@ -1,0 +1,52 @@
+%PDF-1.4
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R  >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [5 0 R 7 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<<  /Length 284 >>
+stream
+BT /F1 14 Tf 0 1 -1 0 100 60 Tm (Invoice 17) Tj ET
+BT /F1 14 Tf 0 1 -1 0 124 60 Tm (1 Consulting 1 200.00) Tj ET
+BT /F1 14 Tf 0 1 -1 0 148 60 Tm (2 Travel 350.00) Tj ET
+BT /F1 14 Tf 0 1 -1 0 172 60 Tm (3 Hotel 410.50) Tj ET
+BT /F1 14 Tf 0 1 -1 0 196 60 Tm (4 Total due 1 960.50) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R /Rotate 90 >>
+endobj
+6 0 obj
+<<  /Length 289 >>
+stream
+BT /F1 14 Tf 0 -1 1 0 495 780 Tm (Invoice 17) Tj ET
+BT /F1 14 Tf 0 -1 1 0 471 780 Tm (1 Consulting 1 200.00) Tj ET
+BT /F1 14 Tf 0 -1 1 0 447 780 Tm (2 Travel 350.00) Tj ET
+BT /F1 14 Tf 0 -1 1 0 423 780 Tm (3 Hotel 410.50) Tj ET
+BT /F1 14 Tf 0 -1 1 0 399 780 Tm (4 Total due 1 960.50) Tj ET
+endstream
+endobj
+7 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents 6 0 R /Rotate 270 >>
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000015 00000 n 
+0000000065 00000 n 
+0000000128 00000 n 
+0000000225 00000 n 
+0000000561 00000 n 
+0000000698 00000 n 
+0000001039 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R  >>
+startxref
+1177
+%%EOF

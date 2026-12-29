@@ -189,6 +189,7 @@ class HandoverTest(unittest.TestCase):
         names = list(connectors.ROLES["read"].tools) + ["send_message", "get_full_chat"]
         names.remove("list_topic_messages")  # added by serve's extras
         names.remove("view_message_images")  # added by serve's image tool
+        names.remove("read_message_document")  # added by serve's document tool
         (root / "telegram_mcp" / "__init__.py").write_text("")
         (root / "telegram_mcp" / "runtime.py").write_text(f"NAMES = {names!r}\n" + FAKE_RUNTIME)
         (root / "telegram_mcp" / "tools" / "__init__.py").write_text("")

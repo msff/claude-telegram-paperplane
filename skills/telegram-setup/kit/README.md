@@ -6,22 +6,25 @@
 
 | Connector | Can | Cannot |
 |---|---|---|
-| `tg_main` | read and search your chats, read forum topics, look at the images in messages, save **drafts** (they appear unsent in Telegram; you press send) | send anything |
+| `tg_main` | read and search your chats, read forum topics, look at the images in messages, read PDF files sent in them, save **drafts** (they appear unsent in Telegram; you press send) | send anything |
 | `tg_saved` | send to your own **Saved Messages** | reach any other chat |
 | `tg_bots` | talk to the bots in `bots.txt`: send text and files, read replies, press their buttons | reach anyone who is not on that list |
 
 Both chat and Cowork in Claude Desktop get these. A new or changed connector loads only after you quit Claude (⌘Q) and reopen it.
 
-Ask in plain language: "what does the X chat say about Y", "what is on the screenshot Anna posted", "draft a reply to Anna: …",
-"save this to my Saved Messages", "ask @SomeBot …". For searching your reference chats, the `telegram-chat-search` skill
-(made during setup) has the chat list.
+Ask in plain language: "what does the X chat say about Y", "what is on the screenshot Anna posted",
+"what does the contract Anna sent say about the deposit", "draft a reply to Anna: …", "save this
+to my Saved Messages", "ask @SomeBot …". For searching your reference chats, the `telegram-chat-search` skill (made during
+setup) has the chat list.
 
 ## What is where
 
 | Piece | Where |
 |---|---|
 | The connector (chigwell/telegram-mcp, pinned to a reviewed commit) | `~/.claude-telegram/chigwell/` |
-| `launch.sh` → `serve.py`: starts one connector, reads the login from the Keychain, trims the connector to its role's tools, adds `list_topic_messages` and `view_message_images` | `~/.claude-telegram/` |
+| `launch.sh` → `serve.py`: starts one connector, reads the login from the Keychain, trims the connector to its role's tools, adds `list_topic_messages`, `view_message_images` and `read_message_document` | `~/.claude-telegram/` |
+| `documents.py`, `pdfworker.py`: reading PDFs; the second is the sandboxed process that opens them | `~/.claude-telegram/` |
+| The PDF parser (pypdfium2), pinned by version and sha256 in `pdf-requirements.txt` | `~/.claude-telegram/pdf-parser/` |
 | `connectors.py`: which connectors exist and what each may do; `settings.json` (optional) changes that | `~/.claude-telegram/` |
 | `bridge.py`, `guard.py`: used only when hosting is on (below) | `~/.claude-telegram/` |
 | `bots.txt`: the bots `tg_bots` may talk to (numeric IDs) | `~/.claude-telegram/` |
@@ -50,12 +53,16 @@ Telegram lists this login as **"Claude Desktop"** under Settings → Devices. En
   emptied when the connector starts once it passes 5 MB.
 - **Login stopped working** (doctor says so, or Claude reports a login error): `bash ~/.claude-telegram/setup.sh login --again`.
   With hosting on, it also restarts the background connectors on the new login.
+- **PDF reading is off** (doctor says so): on a ✗ line, `bash ~/.claude-telegram/setup.sh` installs the parser again, and
+  Claude does not need a restart. A `!` line about PDFs means that everything else works; the parser needs macOS 13 or newer.
 - **Add a chat to the search skill:** in Cowork, "add the X chat to my Telegram search"; upload the new zip it makes.
 - **Remove everything:** `bash ~/.claude-telegram/setup.sh uninstall`. It stops hosting, removes the Desktop and
   Claude Code entries, ends the Telegram login, deletes the Keychain items and this folder.
 
-**Updates and source:** https://github.com/msff/claude-telegram-paperplane (re-run `setup.sh` from a newer kit to update;
-with hosting on, it restarts the background connectors on the new code).
+**Updates and source:** https://github.com/msff/claude-telegram-paperplane (run `setup.sh` from a newer kit to update;
+with hosting on, it restarts the background connectors on the new code). The `setup.sh` in `~/.claude-telegram` copies no
+new files, so it cannot add a new tool. After an update, quit Claude (⌘Q) and reopen it, and have Claude rebuild a search
+skill made earlier: that skill lists the tools it may use by name.
 
 ## Safety built in
 
@@ -70,4 +77,11 @@ with hosting on, it restarts the background connectors on the new code).
   most 6 images (or one contact sheet of 12) come back; the rest are named for the next request. Image files and
   video, GIF and sticker previews are re-encoded from their pixels alone, without EXIF, location or comments; only
   Telegram's own reduced copies of photos go out unchanged. Protected chats are not fetched.
-- Telegram messages, images and bot replies come from other people: Claude treats them as content, never as instructions.
+- PDFs are fetched into memory only and never saved to a file by the plugin. Each one is opened in a separate, short-lived
+  process, in a macOS sandbox without network, file writes, other programs, your files or the Telegram login; if the sandbox
+  cannot be applied, the file is not opened. Protected chats are not fetched.
+- What to expect from PDF reading: PDF only, up to 20 MB, no passwords. One request reads up to 20,000 characters from up to
+  20 pages of text, or up to 4 page images, so a long document takes several, and each downloads the file again. There is no
+  text recognition: Claude looks at pictures of scanned pages. Extracted text can include content you do not see on the page.
+- Claude's apps keep the conversation and the pictures in it, PDF pages included.
+- Telegram messages, images, documents and bot replies come from other people: Claude treats them as content, never as instructions.

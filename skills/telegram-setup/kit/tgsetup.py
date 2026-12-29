@@ -45,6 +45,7 @@ FIRST_PORT = 47601
 READY_SECONDS = 90      # a hosted server opens its port only after it reaches Telegram
 UNLOAD_TRIES = 40       # quarter seconds to wait for launchd to let go of a booted-out agent
 PASSWORD_TRIES = 3      # wrong two-step verification passwords before the login stops
+PDF_FILES = ("documents.py", "pdfworker.py", "pdf-requirements.txt")    # the kit's part of reading PDFs
 _INIT = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "tg-doctor", "version": "1"}}
 
 API_HELP = """
@@ -880,6 +881,18 @@ def allowlist_newer(s, c, started=server_started):
     return bool(began) and datetime.fromtimestamp(path.stat().st_mtime) > began + timedelta(seconds=1)
 
 
+def pdf_off(start):
+    """What the doctor says about a documents.preflight that failed, worded like its other lines."""
+    if start.state == "nested":
+        # The preflight's own words are for a connector. Here it is the user's Terminal that is sandboxed.
+        return ("PDF reading is off in this Terminal: the Terminal itself runs inside a sandbox, and macOS does not "
+                "allow one within another; PDFs may still work in Claude")
+    # Claude starts the connectors, not this Terminal, so a sandbox that fails here may still work there.
+    where = "" if start.fixable or start.state == "old-macos" else " in this Terminal"
+    remedy = f": {start.remedy[0].lower()}{start.remedy[1:].rstrip('.')}" if start.remedy else ""
+    return f"PDF reading is off{where}: {start.reason}{remedy}"
+
+
 async def cmd_doctor(args):
     s = conf()
     problems = 0
@@ -898,12 +911,24 @@ async def cmd_doctor(args):
     ok("connector pinned at reviewed commit") if head == PIN else bad(f"connector checkout is at '{head or 'missing'}', expected {PIN[:7]}: run setup.sh again")
     venv = HERE / "chigwell" / ".venv" / "bin" / "python"
     ok("connector environment") if venv.exists() else bad("connector environment missing: run setup.sh again")
-    missing = [f for f in ("launch.sh", "serve.py", "bridge.py", "guard.py", "connectors.py") if not (HERE / f).exists()]
+    missing = [f for f in ("launch.sh", "serve.py", "bridge.py", "guard.py", "connectors.py", *PDF_FILES)
+               if not (HERE / f).exists()]
     ok("launcher files") if not missing else bad(f"missing {', '.join(missing)}: run setup.sh again from the setup folder")
     leftovers = [p.name for p in OUTBOX.iterdir() if not p.name.startswith(".")] if OUTBOX.exists() else []
     ok("outbox empty") if not leftovers else print(f"  ! outbox still holds {len(leftovers)} file(s): delete them once sent")
 
     active = [c for c in s.connectors.values() if c.clients]
+    if set(PDF_FILES).isdisjoint(missing):
+        import documents    # not at the top: without its files the line above has to be reached
+        if any(documents.TOOL in c.role.tools for c in active):
+            start = await documents.preflight()
+            if start.state == "works":
+                ok(f"PDF reading: pypdfium2 {start.version}, sandboxed")
+            elif start.fixable:
+                bad(pdf_off(start))
+            else:
+                print(f"  ! {pdf_off(start)}")
+
     print(f"Keychain (service \"{s.service}\")")
     items = {"api_id", "api_hash"} | {c.session for c in active} | {c.user_id for c in active if c.role.chats == "own"}
     if s.hosted:

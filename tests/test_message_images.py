@@ -64,6 +64,7 @@ from unittest import mock
 KIT = Path(__file__).resolve().parents[1] / "skills" / "telegram-setup" / "kit"
 sys.path.insert(0, str(KIT))
 import connectors  # noqa: E402
+import documents  # noqa: E402
 import serve  # noqa: E402
 
 TOOL = "view_message_images"
@@ -71,6 +72,7 @@ CHAT_ID = -42
 OTHER_CHAT = -43
 DATE = datetime(2026, 3, 4, 5, 6, 7, tzinfo=timezone.utc)
 FORMATTED_ERROR = "formatted error"
+SENDER = "Anna"
 
 
 # --- Telethon stand-ins ---------------------------------------------------------------------
@@ -379,7 +381,7 @@ def runtime(client, names=("get_pinned_messages",), allowed=(CHAT_ID,), entity=N
         ensure_connected=ensure_connected,
         resolve_entity=resolve_entity,
         get_marked_id=lambda e: -e.id,
-        get_sender_name=lambda m: "Anna",
+        get_sender_name=lambda m: SENDER,
         get_sender_info=lambda m: "Anna [id=5]",
         sanitize_user_content=sanitize_user_content,
         sanitize_name=lambda text, max_length=256: text or "[empty]",
@@ -741,7 +743,7 @@ class ServeHarness(Base):
         """What chigwell registers for every connector, whatever its role: the role's tools and more."""
         names = set(connectors.ROLES[role].tools) | {"send_message", "get_full_chat", "get_pinned_messages",
                                                      "list_messages", "save_draft"}
-        return sorted(names - {"list_topic_messages", TOOL})  # both come from serve.py
+        return sorted(names - {"list_topic_messages", TOOL, documents.TOOL})  # these come from the kit
 
 
 class ServeTest(ServeHarness):

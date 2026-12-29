@@ -2,6 +2,7 @@
 
 Match the user's ✗ line or symptom, then give the fix one step at a time. Every command runs in Terminal on their Mac.
 Re-running `bash ~/.claude-telegram/setup.sh` is always safe: each step skips what is already done.
+It repairs what is installed but copies no new files. To get a new tool, run `setup.sh` from the new kit: this skill's `kit/` folder, copied to theirs as in Phase 2.
 Before the kit is installed, use the copy in their folder (`bash ~/Downloads/telegram-setup/setup.sh` or wherever it is).
 
 ## During setup
@@ -39,6 +40,8 @@ Before the kit is installed, use the copy in their folder (`bash ~/Downloads/tel
 | `send_file` refused | The file must sit in `~/.claude-telegram/outbox/` as a real file (not an alias or link). Pass just its name. |
 | A Keychain dialog asks to allow access | Shouldn't happen: the kit reads only through macOS's own `security` tool. Click Deny, then `bash ~/.claude-telegram/setup.sh login --again` to rewrite the items. |
 | Search finds nothing in a chat they can see | Check the `chat_id` with `get_chat`. If it's a forum and topic IDs changed, refresh the topic map with `list_topics` and rebuild the search skill. |
-| Claude says it cannot see an image in a message | `tg_main` needs `view_message_images`: if it is missing, the install is older, so re-run `bash ~/.claude-telegram/setup.sh`, then ⌘Q and reopen Claude. A search skill built before that does not call it: rebuild the skill. Protected chats ("Restrict saving content"), self-destructing media and image files over 10 MB are refused by design. |
+| Claude says it cannot see an image in a message | `tg_main` needs `view_message_images`: if it is missing, the install is older, so run `setup.sh` from the new kit (not the installed one), then ⌘Q and reopen Claude. A search skill built before that does not call it: rebuild the skill. Protected chats ("Restrict saving content"), self-destructing media and image files over 10 MB are refused by design. |
+| Claude says it cannot read a PDF | Four different cases. **Tool missing:** `tg_main` has no `read_message_document`, so the install is older. Run `setup.sh` from the new kit (not the installed one), then ⌘Q and reopen Claude. **Parser missing:** the tool is there and answers that the PDF parser is missing or is the wrong version. `bash ~/.claude-telegram/setup.sh` is enough, without a restart. **Search skill built earlier:** it does not call the tool. Rebuild the skill. **Refused by design:** protected chats ("Restrict saving content"), self-destructing media, files over 20 MB, PDFs that need a password, and every format but PDF. |
+| "PDF reading is off" in setup or the doctor | ✗ line: `bash ~/.claude-telegram/setup.sh` repairs it, without a restart; if the parser does not install, try another network. `!` line: everything else works, and running setup again helps only if the line says so. The parser needs macOS 13 or newer. "in this Terminal" means that the PDF reader or its sandbox did not start from Terminal. It may still work in Claude: try one PDF there, and if that fails too, look for a newer version of this plugin. |
 
 If none of this fits, ask for the full doctor output. It never prints secrets, only names, counts and ✓/✗ lines.

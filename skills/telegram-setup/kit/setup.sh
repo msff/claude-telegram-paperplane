@@ -11,8 +11,9 @@
 #   bash setup.sh deploy DIR  copy the kit and the connector into DIR, nothing else (for your own setup)
 #
 # Installs into ~/.claude-telegram: the Telegram connector chigwell/telegram-mcp,
-# pinned to a reviewed commit, plus this kit's launcher. The Telegram login goes
-# into the macOS login Keychain (service "claude-telegram"), never into a file.
+# pinned to a reviewed commit, plus this kit's launcher and the PDF parser
+# pypdfium2, pinned by hash. The Telegram login goes into the macOS login
+# Keychain (service "claude-telegram"), never into a file.
 set -euo pipefail
 
 DEST="$HOME/.claude-telegram"
@@ -27,7 +28,32 @@ step() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 die()  { printf '✗ %s\n' "$*" >&2; exit 1; }
 yes_no() { local a; read -r -p "$1 " a; case "$a" in [Yy]*) return 0 ;; [Nn]*) return 1 ;; *) [ "${2:-n}" = y ] ;; esac; }
 helper() { "$PY" "$DEST/tgsetup.py" "$@"; }
-PROGRAM="setup.sh launch.sh serve.py bridge.py guard.py connectors.py tgsetup.py"
+PROGRAM="setup.sh launch.sh serve.py bridge.py guard.py connectors.py documents.py pdfworker.py tgsetup.py pdf-requirements.txt"
+
+# The PDF parser goes into a folder of its own, not into the connector's Python: only the
+# sandboxed worker may open a PDF with it, and uv sync would remove it from there. The pinned
+# version is left alone only if it loads: files can get damaged, and a move to a Mac with
+# another processor leaves the wrong library. The connector's own check finds that out, so
+# parser code runs nowhere but in the sandbox; a start that fails for another reason, such as
+# the sandbox itself, is nothing that a new copy repairs. The folder is replaced only by a
+# complete install, so a failed repair keeps a parser that works.
+install_parser() {
+  local want
+  want="$(sed -n 's/^pypdfium2==\([^ ]*\).*/\1/p' "$DEST/pdf-requirements.txt")"
+  if [ -d "$DEST/pdf-parser/pypdfium2-$want.dist-info" ] && "$PY" -I -B -c 'import asyncio, sys
+sys.path.insert(0, sys.argv[1])
+import documents
+sys.exit(asyncio.run(documents.preflight()).state in ("no-parser", "other-parser", "no-start"))' "$DEST" 2>/dev/null
+  then return 0; fi
+  rm -rf "$DEST/pdf-parser.new"
+  if "$UV" pip install --quiet --python "$PY" --target "$DEST/pdf-parser.new" --require-hashes \
+      --only-binary :all: --no-deps -r "$DEST/pdf-requirements.txt"; then
+    rm -rf "$DEST/pdf-parser" && mv "$DEST/pdf-parser.new" "$DEST/pdf-parser"
+  else
+    rm -rf "$DEST/pdf-parser.new"
+    return 1
+  fi
+}
 
 [ "$(uname -s)" = Darwin ] || die "this setup is for macOS"
 
@@ -115,12 +141,24 @@ fi
 [ -x "$PY" ] || die "the connector's Python environment was not created; see the messages above"
 echo "✓ connector ready"
 
+# PDF reading is an extra: whatever happens to its parser, the rest of the setup goes on.
+PDF_OFF=""
+if [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 13 ]; then
+  PDF_OFF="! PDF reading is off: its parser needs macOS 13 or newer. Everything else works."
+elif install_parser; then
+  echo "✓ PDF parser ready"
+else
+  PDF_OFF="! PDF reading is off: its parser did not install (see above). Everything else works. Run setup.sh again to retry."
+fi
+[ -z "$PDF_OFF" ] || echo "$PDF_OFF"
+
 if [ -n "$DEPLOY" ]; then
   # A hosted connector keeps the code it started with until it restarts.
   helper host restart
   step "Deployed to ${DEST/#$HOME/~}"
   echo "Nothing was logged in or registered. Check it with:  bash ${DEST/#$HOME/~}/setup.sh doctor"
   echo "Quit Claude Desktop (⌘Q) and reopen it to load the new code."
+  [ -z "$PDF_OFF" ] || echo "$PDF_OFF"
   exit 0
 fi
 
