@@ -27,6 +27,7 @@ its whole process group. Each test name starts with the number of the rule it ch
 14  what the worker writes to stderr stays out of the server's stderr and out of the results
 15  the real worker: text, pictures, a form, and the files that cannot be opened; the parser stays outside
 16  a page whose text the worker cut comes back as a part, however little of it is left after cleaning
+17  the start command: the worker's own profile, the real path behind each path the profile names, an isolated Python
 """
 import asyncio
 import json
@@ -378,6 +379,40 @@ class StartTest(Base):
         reading = self.read(f"os.close(0)\nsay({hello() + document(1)!r})\ntime.sleep(0.3)\nsay({words(1) + END!r})",
                             data=data)
         self.assertEqual((list(reading.results), reading.end), ([1], ""))
+
+
+class CommandTest(Base):
+    def test_rule_17_the_sandbox_gets_the_real_paths_and_the_worker_an_isolated_python(self):
+        real, link, heard = self.folder / "real", self.folder / "link", self.folder / "heard"
+        for name in ("base", "venv/bin", "pdf-parser"):
+            (real / name).mkdir(parents=True)
+        for name in ("base/python3", "pdfworker.py"):
+            (real / name).touch()
+        (real / "venv/bin/python").symlink_to(real / "base/python3")
+        link.symlink_to(real)
+        app = real / "base/Resources/Python.app/Contents/MacOS/Python"
+        code = f"json.dump(sys.argv[1:], open({str(heard)!r}, 'w'))\nsay({hello()!r})"
+        for has_app in (False, True):
+            with self.subTest(has_app=has_app):
+                if has_app:
+                    app.parent.mkdir(parents=True)
+                    app.touch()
+                documents._passed.clear()
+                start = self.preflight(code, python=str(link / "venv/bin/python"), prefix=str(link / "venv"),
+                                       base_prefix=str(link / "base"), worker=link / "pdfworker.py",
+                                       parser=link / "pdf-parser")
+                self.assertEqual(start.state, "works")
+                option, profile, *given = json.loads(heard.read_text())
+                self.assertEqual((option, profile), ("-p", pdfworker.PROFILE))
+                named, program = given[:-4], given[-4:]
+                self.assertEqual(set(named[::2]), {"-D"})
+                self.assertEqual(dict(each.split("=", 1) for each in named[1::2]), {
+                    "PYTHON": str(real / "base/python3"), "PYTHON_ROOT": str(real / "base"),
+                    "PYTHON_APP": str(app if has_app else real / "base/python3"), "VENV": str(real / "venv"),
+                    "WORKER": str(real / "pdfworker.py"), "PARSER": str(real / "pdf-parser")})
+                # The venv's own path, not the one behind it: that Python would not be the venv's.
+                self.assertEqual(program, [str(link / "venv/bin/python"), "-I", str(link / "pdfworker.py"),
+                                           str(link / "pdf-parser")])
 
 
 class BoundsTest(Base):

@@ -10,7 +10,8 @@ stand-in in the parser's place: a small package that runs at the moment the pars
 and so shows what parser code can and cannot do there. They need macOS and its sandbox. Each
 test name starts with the number of the rule it checks:
 
- 1  text: one frame per requested page, in order, Latin and Cyrillic; a page without a text layer is empty
+ 1  text: one frame per requested page, in order, Latin and Cyrillic; a page without a text layer is empty; the
+    lines of a turned page stay apart
  2  pictures: RGB rows without padding, as large as the frame says, long edge within the size asked for
  3  a font that is not embedded shows up in the picture: the sandbox leaves the system's fonts readable
  4  a filled-in form shows its values in the picture; the document frame says that there are form fields
@@ -26,7 +27,7 @@ test name starts with the number of the rule it checks:
 12  inside, the parser cannot connect, reach a system service, write, read other files, start programs or read the
     server's environment
 13  the worker's own limits are set before the parser loads
-14  without the parser there is a code for it and no hello
+14  without the parser in its own folder there is a code for it and no hello, whatever else Python could import
 15  when the server is killed, a hung worker ends by its own alarm
 16  the profile allows what this file lists and nothing else: the three probes would not notice most other holes
 """
@@ -208,6 +209,12 @@ class DocumentTest(Base):
                          ["Quarterly report: revenue grew by twelve percent.", "Договор оказания услуг", ""])
         self.assertEqual(end, ("E", b""))
 
+    def test_rule_01_the_lines_of_a_turned_page_stay_apart(self):
+        _, *pages, end = self.read("turned.pdf", [[1, 2]])
+        lines = ["Invoice 17", "1 Consulting 1 200.00", "2 Travel 350.00", "3 Hotel 410.50", "4 Total due 1 960.50"]
+        self.assertEqual([documents.clean_text(self.text(page))[0].split("\n") for page in pages], [lines] * 2)
+        self.assertEqual(end, ("E", b""))
+
     def test_rule_02_pictures_have_the_size_they_name(self):
         _, *pages, end = self.read("text.pdf", [[1, 3]], edge=800)
         self.assertEqual([page[1] for page in pages], [1, 2, 3])
@@ -379,6 +386,24 @@ class ConfinementTest(Base):
 
     def test_rule_14_a_missing_parser_has_its_own_code(self):
         self.assertEqual(self.run_worker(self.folder / "nothing-here"), [("X", b"no-parser")])
+
+    def test_rule_14_a_copy_from_another_folder_is_not_the_parser(self):
+        library = self.folder / "elsewhere" / "pypdfium2_raw"
+        library.mkdir(parents=True)
+        (library / "__init__.py").touch()
+        names_it = "import types\nPYPDFIUM_INFO = types.SimpleNamespace(version='any')\n"
+        found_elsewhere = f"import sys\nsys.path.append({str(library.parent)!r})\nimport pypdfium2_raw\n"
+        reads_it = pdfworker.PROFILE + f'(allow file-read* (subpath "{library.parent}"))'
+        self.assertEqual(self.run_worker(self.stand_in(names_it), profile=reads_it)[0][0], "H")
+        self.assertEqual(self.run_worker(self.stand_in(found_elsewhere + names_it), profile=reads_it),
+                         [("X", b"no-parser")])
+        # The whole package from somewhere else: the folder given to the worker is another, empty one.
+        empty = self.folder / "empty"
+        empty.mkdir()
+        worker = self.worker_with("def load(parser):\n",
+                                  f"sys.path.append({str(self.stand_in(names_it))!r})\n\n\ndef load(parser):\n")
+        elsewhere = pdfworker.PROFILE + f'(allow file-read* (subpath "{self.folder / "stand-in"}"))'
+        self.assertEqual(self.run_worker(empty, worker=worker, profile=elsewhere), [("X", b"no-parser")])
 
     def test_rule_15_a_hung_worker_ends_without_its_server(self):
         worker = self.worker_with("ALARM_SECONDS = WALL_SECONDS + 5", "ALARM_SECONDS = 2")

@@ -484,11 +484,15 @@ class CleaningTest(unittest.TestCase):
     def test_rule_12_line_end_hyphen_markers_become_hyphens(self):
         self.check("agree\x02\r\nment and pay\ufffe\r\nment", "agree-\nment and pay-\nment")
 
+    def test_rule_12_soft_hyphens_are_hyphens_that_the_page_shows(self):
+        self.check("pages 10\xad12, +49\xad711\xad5550, agree\xad\r\nment", "pages 10-12, +49-711-5550, agree-\nment")
+
     def test_rule_12_every_kind_of_line_break_becomes_one_line_feed(self):
         self.check("a\r\nb\rc\nd\x0be\x0cf\x85g\u2028h\u2029i", "a\nb\nc\nd\ne\nf\ng\nh\ni")
 
     def test_rule_12_control_invisible_and_direction_characters_are_removed_and_counted(self):
-        for hidden in ("\x00", "\x1b", "\x7f", "\x9b", "\xad", "\u061c", "\u200b", "\u200c", "\u200d", "\u200e",
+        for hidden in ("\x00", "\x1b", "\x7f", "\x9b", "\u061c", "\u034f", "\u115f",
+                       "\u1160", "\u17b4", "\u17b5", "\u2065", "\u3164", "\uffa0", "\U0001bca0", "\U0001d17a", "\u200b", "\u200c", "\u200d", "\u200e",
                        "\u200f", "\u202a", "\u202e", "\u2060", "\u2063", "\u2066", "\u2069", "\ufe0f", "\ufeff",
                        "\U000e0001", "\U000e0041", "\U000e007f", "\U000e0100", "\ud800"):
             self.check(f"pay{hidden}ment", "payment", 1)
@@ -537,7 +541,7 @@ class ForgeryTest(unittest.TestCase):
 
     def test_rule_13_hiding_the_forgery_behind_removed_characters_does_not_help(self):
         for raw in ("a\n=\u200b== page 9 of 9 ===", "a\u2028=== page 9 of 9 ===", "a\x0c=== page 9 of 9 ===",
-                    "a\r\u202e=== page 9 of 9 ==="):
+                    "a\r\u202e=== page 9 of 9 ===", "a\n\u034f=== page 9 of 9 ===", "a\n=\u3164== page 9 of 9 ==="):
             self.assertEqual(documents.clean_text(raw)[0], "a\n === page 9 of 9 ===", ascii(raw))
         self.assertEqual(documents.clean_text("=== page 9 of 9 ===")[0], " === page 9 of 9 ===")
 

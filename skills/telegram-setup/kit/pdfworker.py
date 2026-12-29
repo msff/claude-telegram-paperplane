@@ -199,9 +199,15 @@ def pages_to_read(ranges, count, limit):
 
 
 def read_text(page):
+    """Whether the text was cut, as one byte, and the text.
+
+    On a page turned by 90 or 270 degrees the parser's bounded text has no line breaks, which joins
+    the figures of one row to the next. Its other call keeps them, and also returns text outside the
+    visible page, so it is used on those pages only.
+    """
     textpage = page.get_textpage()
     try:
-        text = textpage.get_text_bounded()
+        text = textpage.get_text_range() if page.get_rotation() in (90, 270) else textpage.get_text_bounded()
     finally:
         textpage.close()
     return bytes([len(text) > TEXT_LIMIT]) + text[:TEXT_LIMIT].encode()
@@ -236,13 +242,24 @@ def read_page(document, number, edge):
         page.close()
 
 
+def load(parser):
+    """The parser package from this folder. A copy that this Python has elsewhere is not the pinned one."""
+    sys.path.insert(0, parser)
+    import pypdfium2
+    folder = os.path.realpath(parser) + os.sep
+    for name, module in list(sys.modules.items()):
+        # The library itself is in a package of its own, pypdfium2_raw.
+        if name.startswith("pypdfium2") and not os.path.realpath(module.__file__).startswith(folder):
+            raise ImportError(name)
+    return pypdfium2
+
+
 def main(parser):
     set_limits()
     if not confined():
         return send(b"X", b"not-confined")
-    sys.path.insert(0, parser)
     try:
-        import pypdfium2
+        pypdfium2 = load(parser)
     except Exception:   # a half-made folder fails in other ways than ImportError; the remedy is the same
         return send(b"X", b"no-parser")
     send(b"H", struct.pack(">H", PROTOCOL) + pypdfium2.PYPDFIUM_INFO.version.encode())

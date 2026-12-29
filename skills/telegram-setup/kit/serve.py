@@ -656,7 +656,8 @@ def _when(msg):
 def _chat_label(rt, entity):
     title = getattr(entity, "title", None) or " ".join(
         x for x in (getattr(entity, "first_name", None), getattr(entity, "last_name", None)) if x)
-    return f'"{rt.sanitize_name(title) if title else "this chat"}" ({rt.get_marked_id(entity)})'
+    title = rt.sanitize_name(title).replace('"', "'") if title else "this chat"     # it stands in double quotes
+    return f'"{title}" ({rt.get_marked_id(entity)})'
 
 
 def _label(rt, where, msg, kind):

@@ -72,6 +72,7 @@ CHAT_ID = -42
 OTHER_CHAT = -43
 DATE = datetime(2026, 3, 4, 5, 6, 7, tzinfo=timezone.utc)
 FORMATTED_ERROR = "formatted error"
+SENDER = "Anna"
 
 
 # --- Telethon stand-ins ---------------------------------------------------------------------
@@ -380,7 +381,7 @@ def runtime(client, names=("get_pinned_messages",), allowed=(CHAT_ID,), entity=N
         ensure_connected=ensure_connected,
         resolve_entity=resolve_entity,
         get_marked_id=lambda e: -e.id,
-        get_sender_name=lambda m: "Anna",
+        get_sender_name=lambda m: SENDER,
         get_sender_info=lambda m: "Anna [id=5]",
         sanitize_user_content=sanitize_user_content,
         sanitize_name=lambda text, max_length=256: text or "[empty]",

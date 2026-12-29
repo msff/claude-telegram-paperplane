@@ -14,6 +14,7 @@ The output is the same on every run, so a rebuild without a change leaves git cl
   shapes.pdf       pages with odd boxes: 1 cropped to nothing, 2 endlessly wide, 3 a 1:50 strip,
                    4 a 1:4 strip, 5 a box of zeros, 6 corners swapped
   no-pages.pdf     a valid file without a page
+  turned.pdf       the lines of a table on pages stored sideways: 1 turned by 90 degrees, 2 by 270
 """
 import hashlib
 from pathlib import Path
@@ -21,6 +22,7 @@ from pathlib import Path
 LATIN = "Quarterly report: revenue grew by twelve percent."
 CYRILLIC = "Договор оказания услуг"
 FIELD_VALUE = "Filled in by hand"
+TABLE = ("Invoice 17", "1 Consulting 1 200.00", "2 Travel 350.00", "3 Hotel 410.50", "4 Total due 1 960.50")
 A4 = (0, 0, 595, 842)
 PASSWORD_PAD = bytes.fromhex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A")
 
@@ -151,10 +153,21 @@ def shapes_pdf():
     return doc.write()
 
 
+def turned_pdf():
+    """The text runs up or down the stored page, so that it is upright once a reader has turned the page."""
+    doc = Document()
+    font = b"/Font << /F1 %d 0 R >>" % latin_font(doc)
+    for degrees, matrix, x, y, step in ((90, b"0 1 -1 0", 100, 60, 24), (270, b"0 -1 1 0", 495, 780, -24)):
+        lines = (b"BT /F1 14 Tf %s %d %d Tm (%s) Tj ET" % (matrix, x + at * step, y, line.encode())
+                 for at, line in enumerate(TABLE))
+        doc.page(b"\n".join(lines), font, entries=b"/Rotate %d" % degrees)
+    return doc.write()
+
+
 def build():
     return {"text.pdf": text_pdf(), "form.pdf": form_pdf(), "password.pdf": one_page_pdf("secret"),
             "no-password.pdf": one_page_pdf(""), "million.pdf": one_page_pdf(count=1_000_000, copies=2),
-            "shapes.pdf": shapes_pdf(), "no-pages.pdf": Document().write()}
+            "shapes.pdf": shapes_pdf(), "no-pages.pdf": Document().write(), "turned.pdf": turned_pdf()}
 
 
 if __name__ == "__main__":

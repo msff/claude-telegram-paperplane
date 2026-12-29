@@ -3,8 +3,8 @@
 The parser tests run the real script's deploy command into a temporary folder, with
 stand-ins for git, uv and sw_vers first on PATH and a temporary HOME, so nothing is
 downloaded and no real install is touched. The connector's Python is a stand-in, too: it
-runs only the check whether the parser, here an empty package, loads. Rule 08 looks at a real deploy and runs only
-under the Python of one. Each parser test name starts with the number of the rule it checks:
+runs only the check whether the parser, here an empty package, starts in its sandbox. Rule 08 looks at a real
+deploy and runs only under the Python of one. Each parser test name starts with the number of the rule it checks:
 
  1  $PROGRAM names every script and requirements file of the kit, so a new file cannot be forgotten
  2  the requirements file pins one package to an exact version, with one sha256 per Mac architecture
@@ -15,6 +15,7 @@ under the Python of one. Each parser test name starts with the number of the rul
  7  macOS 12 and older skip the install and say why
  8  a real deploy holds the pinned version, and the connector's own Python cannot import it by itself
  9  a parser at the pinned version that does not load is installed again, so that a repair does repair it
+10  setup runs parser code only inside the sandbox
 """
 import importlib.util
 import os
@@ -47,13 +48,20 @@ fi
 printf '%s\\n' "$@" > "$FAKE_LOG"
 while [ $# -gt 0 ]; do [ "$1" = --target ] && target="$2"; shift; done
 mkdir -p "$target/pypdfium2"
-echo 'PYPDFIUM_INFO = "any"' > "$target/pypdfium2/__init__.py"
+printf 'import types\\nPYPDFIUM_INFO = types.SimpleNamespace(version="%s")\\n' "$FAKE_VERSION" \\
+  > "$target/pypdfium2/__init__.py"
 [ -z "$FAKE_UV_FAILS" ] || { echo "no such wheel" >&2; exit 2; }
 mkdir "$target/pypdfium2-$FAKE_VERSION.dist-info"
 """
 FAKE_SW_VERS = """#!/bin/bash
 echo "$FAKE_MACOS"
 """
+
+
+def sandbox_works():
+    """False inside another sandbox, which macOS does not let us nest."""
+    return sys.platform == "darwin" and subprocess.run(
+        ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"], capture_output=True).returncode == 0
 
 
 def pinned_version():
@@ -148,6 +156,16 @@ class ParserInstallTest(unittest.TestCase):
         self.assertFalse(self.log.exists(), "the parser was installed again")
         self.assertIn("marker", self.held())
 
+    @unittest.skipUnless(sandbox_works(), "needs a sandbox that starts")
+    def test_rule_10_parser_code_runs_only_inside_the_sandbox(self):
+        self.deploy()
+        ran, escaped = self.parser / "pypdfium2" / "__init__.py", self.root / "escaped"
+        ran.write_text(ran.read_text() + f"try:\n    open({str(escaped)!r}, 'w')\nexcept PermissionError:\n    pass\n")
+        self.deploy()
+        self.assertFalse(self.log.exists(), "the parser was installed again")     # so its code did run
+        self.assertFalse(escaped.exists(), "setup ran the parser's code outside the sandbox")
+
+    @unittest.skipUnless(sandbox_works(), "needs a sandbox that starts")
     def test_rule_09_a_parser_that_does_not_load_is_installed_again(self):
         self.deploy()
         code = self.parser / "pypdfium2" / "__init__.py"

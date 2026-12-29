@@ -61,7 +61,7 @@ Then ask Claude to "set up Telegram for Claude".
 
 1. Checks for macOS, Claude Desktop, git (Apple's command line tools) and [uv](https://docs.astral.sh/uv/). It offers to install uv with its official installer.
 2. Copies the kit to `~/.claude-telegram/`.
-3. Clones [chigwell/telegram-mcp](https://github.com/chigwell/telegram-mcp) and checks out one reviewed commit (`9760717`, v3.2.66), then installs its locked dependencies (`uv sync --frozen`). Also installs the PDF parser, [pypdfium2](https://github.com/pypdfium2-team/pypdfium2) 5.16.1, into its own folder `pdf-parser` beside the kit, pinned by version and sha256 in `pdf-requirements.txt`. The parser needs macOS 13 or newer; without it, everything except PDF reading works.
+3. Clones [chigwell/telegram-mcp](https://github.com/chigwell/telegram-mcp) and checks out one reviewed commit (`9760717`, v3.2.66), then installs its locked dependencies (`uv sync --frozen`). Also installs the PDF parser, [pypdfium2](https://github.com/pypdfium2-team/pypdfium2), into its own folder `pdf-parser` beside the kit, pinned by version and sha256 in `pdf-requirements.txt`. The parser needs macOS 13 or newer; without it, everything except PDF reading works.
 4. Asks for your Telegram `api_id` and `api_hash` (from [my.telegram.org](https://my.telegram.org)), logs in by QR code or phone, and stores everything in the login Keychain under `claude-telegram`.
 5. Optionally adds bots by username. It checks each one really is a bot and stores its numeric ID.
 6. Adds `tg_main`, `tg_saved` and `tg_bots` to Claude Desktop's config, after backing it up, then runs a health check.

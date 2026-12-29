@@ -33,13 +33,17 @@ PROGRAM="setup.sh launch.sh serve.py bridge.py guard.py connectors.py documents.
 # The PDF parser goes into a folder of its own, not into the connector's Python: only the
 # sandboxed worker may open a PDF with it, and uv sync would remove it from there. The pinned
 # version is left alone only if it loads: files can get damaged, and a move to a Mac with
-# another processor leaves the wrong library. The folder is replaced only by a complete
-# install, so a failed repair keeps a parser that works.
+# another processor leaves the wrong library. The connector's own check finds that out, so
+# parser code runs nowhere but in the sandbox; a start that fails for another reason, such as
+# the sandbox itself, is nothing that a new copy repairs. The folder is replaced only by a
+# complete install, so a failed repair keeps a parser that works.
 install_parser() {
   local want
   want="$(sed -n 's/^pypdfium2==\([^ ]*\).*/\1/p' "$DEST/pdf-requirements.txt")"
-  if [ -d "$DEST/pdf-parser/pypdfium2-$want.dist-info" ] && "$PY" -I -B -c \
-      'import sys; sys.path.insert(0, sys.argv[1]); from pypdfium2 import PYPDFIUM_INFO' "$DEST/pdf-parser" 2>/dev/null
+  if [ -d "$DEST/pdf-parser/pypdfium2-$want.dist-info" ] && "$PY" -I -B -c 'import asyncio, sys
+sys.path.insert(0, sys.argv[1])
+import documents
+sys.exit(asyncio.run(documents.preflight()).state in ("no-parser", "other-parser", "no-start"))' "$DEST" 2>/dev/null
   then return 0; fi
   rm -rf "$DEST/pdf-parser.new"
   if "$UV" pip install --quiet --python "$PY" --target "$DEST/pdf-parser.new" --require-hashes \

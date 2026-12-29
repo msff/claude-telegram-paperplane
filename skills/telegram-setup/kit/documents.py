@@ -60,11 +60,15 @@ PAGES_PROBLEM = (f'Error: pages must look like "7", "3-9", "1-5,8" or "12-" (pag
 PAGES_PART = re.compile(rf"\s*([0-9]{{1,{PAGES_DIGITS}}})\s*(?:(-)\s*([0-9]{{1,{PAGES_DIGITS}}})?\s*)?")
 DASHES = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"), "-")
 
-HYPHENS = {0x02: "-", 0xFFFE: "-"}  # what PDFium returns for a hyphen at the end of a line
+# What PDFium returns for a hyphen at the end of a line, and the soft hyphen: many PDFs store the hyphens
+# they show as one, also between figures, so removing it would turn 10-12 into 1012.
+HYPHENS = {0x02: "-", 0xAD: "-", 0xFFFE: "-"}
 LINE_BREAK = re.compile("\r\n|[\r\x0b\x0c\x85\u2028\u2029]")
 INVISIBLE = re.compile(
     "[\x00-\x08\x0e-\x1f\x7f-\x9f"                       # controls, except tab and line feed
-    "\xad\u200b-\u200d\u2060-\u2064\ufeff\ufff9-\ufffb"  # soft hyphen, zero-width characters, hidden annotations
+    "\u200b-\u200d\u2060-\u2065\ufeff\ufff9-\ufffb"      # zero-width characters, hidden annotations
+    "\u034f\u115f\u1160\u17b4\u17b5\u3164\uffa0"         # a joiner, Hangul fillers and Khmer vowels without a shape
+    "\U0001bca0-\U0001bca3\U0001d173-\U0001d17a"         # controls of shorthand and of musical notation
     "\u061c\u200e\u200f\u202a-\u202e\u2066-\u206f"       # writing direction, and its deprecated controls
     "\u180b-\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef"    # variation selectors
     "\U000e0000-\U000e007f\ud800-\udfff]")               # tags, which can carry hidden text; lone surrogates
@@ -775,8 +779,13 @@ class _NotRead(Exception):
     """Why the document is not read; the text is the tool's whole answer."""
 
 
+def _unquoted(name):
+    """A name for line one, which puts names in double quotes: with one of its own it could end there."""
+    return name.replace('"', "'")
+
+
 def _name(rt, kit, media):
-    return kit.shown_name(rt, media) or "unnamed document"
+    return _unquoted(kit.shown_name(rt, media)) or "unnamed document"
 
 
 def _attached(rt, kit, msg, entity, message_id):
@@ -950,8 +959,8 @@ async def _read(rt, kit, chat_id, message_id, request, output, account):
         raise _NotRead(f'"{name}" {why}')
 
     facts = {"name": name, "size": len(data), "form_fields": reading.form_fields,
-             "message": f"message {message_id} in {kit.chat_label(rt, entity)}, from {rt.get_sender_name(msg)}, "
-                        f"{kit.when(msg)}",
+             "message": f"message {message_id} in {kit.chat_label(rt, entity)}, "
+                        f"from {_unquoted(rt.get_sender_name(msg))}, {kit.when(msg)}",
              "call": {"chat_id": chat_id, "message_id": message_id, **({"account": account} if account else {})}}
     pictures, results, stopped, crashed = _pictures(kit, reading)
     answer = compose_answer(request, reading.count, output, results, facts, stopped, crashed)
