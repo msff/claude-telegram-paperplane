@@ -1,0 +1,6 @@
+# The PDF parser, installed by setup.sh into its own folder (pdf-parser), which only the
+# sandboxed pdfworker.py loads. This file is the one place that holds its version.
+# Hashes: the macOS wheels for Apple Silicon and Intel, from https://pypi.org/pypi/pypdfium2/5.16.1/json
+pypdfium2==5.16.1 \
+    --hash=sha256:246cf71341f33834457aa06832d7814764848cbc8ebd3ca846931cb7c00215e9 \
+    --hash=sha256:b2fd874c439ec9118c63520b7c6ac46fad4e161d0193698e55e077e9d4f3ddc5
