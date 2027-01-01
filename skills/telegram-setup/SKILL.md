@@ -21,18 +21,18 @@ Tell the user what they get:
 
 | Connector | Claude can | Claude cannot |
 |---|---|---|
-| `tg_main` | read and search their chats and forum topics, look at the images in messages, and read PDF files sent in them; save drafts they send themselves | send anything |
+| `tg_main` | read and search their chats and forum topics, look at the images in messages, and read PDF and text files sent in them; save drafts they send themselves | send anything |
 | `tg_saved` | send to their own Saved Messages | reach any other chat |
 | `tg_bots` (optional) | talk to bots they list: text, files, buttons | reach anyone not on that list |
 
-Reading PDFs has limits: PDF only (no Word or Excel), up to 20 MB, no passwords, a few pages per call. There is no text recognition: Claude looks at pictures of scanned pages, and Claude's apps keep those pictures with the conversation. On macOS 12 or older PDFs stay off, and everything else works.
+Reading files has limits: PDFs and text files (Markdown, HTML, `.txt`, `.csv`, `.json` and `.log`), no Word or Excel, up to 20 MB, no passwords, a few pages per call. There is no text recognition: Claude looks at pictures of scanned pages, and Claude's apps keep those pictures with the conversation. On macOS 12 or older PDFs stay off, and everything else works, text files included.
 
 What they need: a Mac with Claude Desktop, Telegram on their phone, about 10 minutes, and permission to run Terminal. Check that this is Cowork, i.e. that you can write to a folder of theirs. In plain chat (no file tools), ask them to open Cowork and start there. In Claude Code, copy the kit to `~/Downloads/telegram-setup/` and have them run it themselves with `! bash ~/Downloads/telegram-setup/setup.sh`: it is interactive.
 
 ## Phase 2: Put the kit on their Mac
 
 1. They need a folder attached to this task. If none is attached, ask them to add one; Downloads is fine.
-2. Copy this skill's `kit/` folder into it as `telegram-setup/`, e.g. `cp -R <this skill's directory>/kit "<attached folder>/telegram-setup"`. Check that it holds every file `setup.sh` installs: `setup.sh`, `launch.sh`, `serve.py`, `bridge.py`, `guard.py`, `connectors.py`, `documents.py`, `pdfworker.py`, `tgsetup.py`, `pdf-requirements.txt`, plus `README.md`.
+2. Copy this skill's `kit/` folder into it as `telegram-setup/`, e.g. `cp -R <this skill's directory>/kit "<attached folder>/telegram-setup"`. Check that it holds every file `setup.sh` installs: `setup.sh`, `launch.sh`, `serve.py`, `bridge.py`, `guard.py`, `connectors.py`, `documents.py`, `pdfworker.py`, `textfiles.py`, `tgsetup.py`, `pdf-requirements.txt`, plus `README.md`.
 3. Offer to explain any file before they run it. `setup.sh` is the only one they run. It installs into `~/.claude-telegram`, fetches the open-source connector chigwell/telegram-mcp pinned to one reviewed commit and the PDF parser pypdfium2 pinned by version and hash, and changes nothing else except three entries in Claude Desktop's config, which it backs up first.
 
 ## Phase 3: Run it in Terminal

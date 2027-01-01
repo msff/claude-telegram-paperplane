@@ -45,7 +45,7 @@ FIRST_PORT = 47601
 READY_SECONDS = 90      # a hosted server opens its port only after it reaches Telegram
 UNLOAD_TRIES = 40       # quarter seconds to wait for launchd to let go of a booted-out agent
 PASSWORD_TRIES = 3      # wrong two-step verification passwords before the login stops
-PDF_FILES = ("documents.py", "pdfworker.py", "pdf-requirements.txt")    # the kit's part of reading PDFs
+PDF_FILES = ("documents.py", "pdfworker.py", "textfiles.py", "pdf-requirements.txt")    # the kit's part of reading documents
 _INIT = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "tg-doctor", "version": "1"}}
 
 API_HELP = """

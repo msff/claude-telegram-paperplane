@@ -140,7 +140,7 @@ class PdfReadingTest(unittest.TestCase):
     """The whole health check of an install with nothing else wrong; everything outside the install is stubbed."""
 
     WORKS = documents.Start("works", "5.16.1", "", "", False)
-    FILES = ("launch.sh", "serve.py", "bridge.py", "guard.py", "connectors.py", "documents.py", "pdfworker.py",
+    FILES = ("launch.sh", "serve.py", "bridge.py", "guard.py", "connectors.py", "documents.py", "pdfworker.py", "textfiles.py",
              "pdf-requirements.txt")
 
     def setUp(self):
@@ -237,7 +237,7 @@ class PdfReadingTest(unittest.TestCase):
                 self.assertEqual((problems, lines, asked), (0, [], 0), text)
 
     def test_a_missing_file_of_the_pdf_reader_is_reported_with_the_launcher_files(self):
-        for name in ("documents.py", "pdfworker.py", "pdf-requirements.txt"):
+        for name in ("documents.py", "pdfworker.py", "textfiles.py", "pdf-requirements.txt"):
             # Without either module "import documents" fails, as it does here; tgsetup.py has to load all the same.
             with self.subTest(name), mock.patch.dict(sys.modules, {"documents": None}):
                 spec = importlib.util.spec_from_file_location("tgsetup_again", tgsetup.__file__)
