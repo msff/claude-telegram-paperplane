@@ -4,10 +4,11 @@ documents.py imports the first part. Such a file has no pages, so its text is cu
 PAGE_CHARS here, and the answer, the page ranges and the follow-up calls work as they do for a PDF.
 
 Run as a program, this file turns HTML into readable text: UTF-8 on stdin, a JSON object on
-stdout. That happens in a process of its own, without the Telegram login, because a file can be
-written to keep Python's parser busy for minutes; documents.py ends the process when its time is
-up. The parser is plain Python and only ever produces text, so it needs no sandbox like the PDF
-reader's. Nothing is fetched: links and pictures are named, never opened.
+stdout; with the argument "hidden", what the HTML hides comes along, marked. That happens in a
+process of its own, without the Telegram login, because a file can be written to keep Python's
+parser busy for minutes; documents.py ends the process when its time is up. The parser is plain
+Python and only ever produces text, so it needs no sandbox like the PDF reader's. Nothing is
+fetched: links and pictures are named, never opened.
 
 Standard library only.
 """
@@ -121,6 +122,12 @@ HIDDEN_STYLE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:
 SPACE = re.compile(r"[ \t\r\n\f]+")
 LINK = re.compile(r"(?:https?|mailto|tel|tg):", re.I)
 NEAR = 200              # open elements looked at for the one a tag belongs to: no real page nests deeper
+CODE = {"pre", "code", "kbd", "samp"}     # coloured code is cut into elements in the middle of words
+OPENING = "([{\u00ab\u201e\u201c/-_"          # no space is put after these, nor before those of CLOSING
+CLOSING = ".,:;!?)]}\u00bb\u201d\u2026%/-_"
+HIDDEN_LINE = "[hidden] "
+LINE_BREAK = re.compile("\r\n|[\r\x0b\x0c\x85\u2028\u2029]")     # as in documents.py
+LINE_CHARS = 1_000      # of a hidden line: each page has to start with a line, or the mark would be lost
 LINK_CHARS = 300        # shown of an address: tracking links can go on for thousands
 
 
@@ -137,25 +144,34 @@ def _bare(address):
 class Reader(HTMLParser):
     """Collects what a page shows without its stylesheets, and counts what its own marks hide.
 
-    want: line breaks due before the next text. fresh: a cell, an item or a heading has just begun,
-    so a block inside it starts no new line.
+    show: what they hide is collected, too. out: (text, whether it is hidden). want: line breaks due
+    before the next text. fresh: a cell, an item or a heading has just begun, so a block inside it
+    starts no new line. ended: nothing came since an element ended; apart: nor
+    since the next one began, so only their styling keeps the two apart.
     """
 
-    def __init__(self):
+    def __init__(self, show=False):
         super().__init__(convert_charrefs=True)
         self.out, self.open, self.title = [], [], []
         self.want, self.prefix, self.fresh, self.spaced = 0, "", False, True
         self.no_text = self.hidden = self.hidden_chars = self.pre = 0
+        self.show, self.code, self.ended, self.apart = show, 0, False, False
         self.link = None    # (address, where its text begins in out)
 
     # Output
 
     def put(self, text):
         if self.want and self.out:
-            self.out.append("\n" * self.want)
-        self.out.append(self.prefix + text)
-        self.want, self.prefix, self.fresh = 0, "", False
+            self.out.append(("\n" * self.want, False))
+        elif self.apart and not self.code and not self.spaced and not self.fresh and self.out:
+            if self.out[-1][0][-1:] not in OPENING and text[:1] not in CLOSING and text[:1] != " ":
+                text = " " + text
+        self.out.append((self.prefix + text, self.hidden > 0))
+        self.want, self.prefix, self.fresh, self.ended, self.apart = 0, "", False, False, False
         self.spaced = text[-1:] in (" ", "\n")
+
+    def seen(self):
+        return not self.no_text and (self.show or not self.hidden)
 
     def gap(self, lines):
         if not self.fresh:
@@ -166,9 +182,12 @@ class Reader(HTMLParser):
             return
         if self.open and self.open[-1].tag == "title":
             self.title.append(data)
-        elif self.hidden:
+            return
+        if self.hidden:
             self.hidden_chars += len(data.strip())
-        elif self.pre:
+        if not self.seen():
+            return
+        if self.pre:
             self.put(data)
         else:
             data = SPACE.sub(" ", data)
@@ -187,8 +206,12 @@ class Reader(HTMLParser):
             self.end_open({"p"}, {"table", "td", "th", "button"})
         attrs = dict(reversed(attrs))   # of a repeated attribute the first one counts
         if tag in VOID:
-            if not self.no_text and not self.hidden and not self.marked(attrs):
+            hidden = self.marked(attrs)
+            self.hidden += hidden
+            if self.seen():
+                self.apart = self.apart or self.ended
                 self.void(tag, attrs)
+            self.hidden -= hidden
             return
         if tag == "a":
             self.end_open({"a"}, {"table", "td", "th"})
@@ -197,7 +220,9 @@ class Reader(HTMLParser):
         self.no_text += tag in NO_TEXT
         self.hidden += element.hidden
         self.pre += tag == "pre"
-        if not self.no_text and not self.hidden:
+        self.code += tag in CODE
+        if self.seen():
+            self.apart = self.apart or self.ended or tag == "button"
             self.begin(element, attrs)
 
     def handle_startendtag(self, tag, attrs):
@@ -278,10 +303,10 @@ class Reader(HTMLParser):
     def close_last(self):
         element = self.open.pop()
         tag = element.tag
-        if not self.no_text and not self.hidden:
+        if self.seen():
             if tag == "a" and self.link:
                 address, begun = self.link
-                self.link, label = None, "".join(self.out[begun:])
+                self.link, label = None, "".join(text for text, _ in self.out[begun:])
                 if label.strip() and _bare(label) != _bare(address):
                     short = address if len(address) <= LINK_CHARS else address[:LINK_CHARS] + "..."
                     self.put(f" ({short})")
@@ -294,17 +319,44 @@ class Reader(HTMLParser):
                     self.fresh, self.prefix = False, ""
                 inner = tag in ("ul", "ol") and self.in_item()
                 self.gap(2 if tag in APART and not inner else 1)
+            self.ended, self.apart = True, self.apart or tag == "button"
         self.no_text -= tag in NO_TEXT
         self.hidden -= element.hidden
         self.pre -= tag == "pre"
+        self.code -= tag in CODE
+
+    # Result
+
+    def lines(self):
+        """The text in lines, each of them either shown or hidden. A hidden one says so itself.
+
+        A mark at the start and the end of hidden text would not do: the text could contain the end
+        mark, and a page could begin between the two.
+        """
+        lines = [["", False]]
+        for text, hidden in self.out:
+            for at, part in enumerate(LINE_BREAK.sub("\n", text).split("\n")):
+                if at or (part.strip() and lines[-1][0].strip() and lines[-1][1] != hidden):
+                    lines.append(["", False])
+                    part = part if at else part.lstrip(" ")
+                if part:
+                    lines[-1][1] = hidden if part.strip() else lines[-1][1]
+                    lines[-1][0] += part
+        for text, hidden in lines:
+            text = text.rstrip(" ")
+            while hidden and len(text) > LINE_CHARS:
+                cut = text.rfind(" ", LINE_CHARS // 2, LINE_CHARS) + 1 or LINE_CHARS
+                yield HIDDEN_LINE + text[:cut]
+                text = text[cut:]
+            yield HIDDEN_LINE + text if hidden else text
 
 
-def html_text(html):
-    """{"text": what the page shows, "hidden": how many characters its own marks hide}."""
-    reader = Reader()
+def html_text(html, show=False):
+    """{"text": what the page shows, "hidden": how many characters its own marks hide}. show: those come, too."""
+    reader = Reader(show)
     reader.feed(html)
     reader.close()
-    text = "\n".join(line.rstrip(" ") for line in "".join(reader.out).split("\n")).strip("\n")
+    text = "\n".join(reader.lines()).strip("\n")
     title = SPACE.sub(" ", "".join(reader.title)).strip()
     if title:
         text = f"Title: {title}\n\n{text}"
@@ -312,4 +364,4 @@ def html_text(html):
 
 
 if __name__ == "__main__":
-    json.dump(html_text(sys.stdin.buffer.read().decode("utf-8", "replace")), sys.stdout)
+    json.dump(html_text(sys.stdin.buffer.read().decode("utf-8", "replace"), "hidden" in sys.argv[1:]), sys.stdout)

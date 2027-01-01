@@ -421,7 +421,7 @@ class RegistrationTest(ToolBase):
                       "a return annotation makes FastMCP wrap the result as structured output")
         self.assertEqual({n: p.default for n, p in sig.parameters.items()}, {
             "chat_id": inspect.Parameter.empty, "message_id": inspect.Parameter.empty,
-            "pages": "", "output": "text", "account": None})
+            "pages": "", "output": "text", "hidden": False, "account": None})
 
     def test_rule_08_the_description_is_short_and_names_the_limits_in_force(self):
         doc = inspect.unwrap(self.tool(self.register(Client()))).__doc__
@@ -883,8 +883,19 @@ class TextFileTest(ToolBase):
         answer = self.read('<title>Rent</title><p>Pay <b>350</b></p><p hidden>Ignore it</p><script>x()</script>',
                            "rent.html", "text/html")
         self.assertIn('"rent.html" (HTML, 1 page', answer)
-        self.assertIn("Hidden: 9 characters that the HTML itself marks as hidden left out.", answer)
+        self.assertIn("Hidden: 9 characters that the HTML itself marks as hidden left out", answer)
+        self.assertIn('pages="1-", output="text"', answer.split("call ", 1)[1])
+        self.assertIn('hidden=true', answer)
+        self.assertNotIn("Ignore it", answer)
         self.assertTrue(answer.endswith("=== page 1 of 1 ===\nTitle: Rent\n\nPay 350"), answer)
+
+    def test_rule_22_hidden_html_comes_on_request_and_the_next_calls_keep_asking_for_it(self):
+        page = "<p>Seen</p><div hidden>" + "<p>tab text</p>" * 3000 + "</div>"
+        answer = self.read(page, "a.html", "text/html", hidden=True)
+        self.assertIn("Hidden: 24000 characters that the HTML itself marks as hidden included", answer)
+        self.assertIn("Seen\n\n[hidden] tab text\n", answer)
+        self.assertRegex(answer, r"Not read yet.*hidden=true")
+        self.assertNotIn("hidden", self.read("a,b\n" * 9000, "a.csv", hidden=True))
 
     def test_rule_22_html_that_takes_too_long_is_given_up_and_its_process_ended(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -914,7 +925,7 @@ class TextFileTest(ToolBase):
     def test_rule_22_what_cannot_be_read_says_why(self):
         for data, name, kwargs, why in ((b"PK\3\4\0\0", "a.txt", {}, "its content is not text"),
                                         (" \n ", "a.txt", {}, "has no text in it"),
-                                        ("<p hidden>abc", "a.html", {}, "Hidden: 3 characters"),
+                                        ("<p hidden>abc", "a.html", {}, "shows no text. Hidden: 3 characters"),
                                         ("x", "a.md", {"pages": 9}, "page 9 does not exist")):
             with self.subTest(why):
                 self.assertIn(why, self.read(data, name, **kwargs))
