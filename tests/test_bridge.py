@@ -106,6 +106,20 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(got, [{"jsonrpc": "2.0", "id": 1, "result": {"echo": "tools/list"}}])
         self.assertEqual(len(self.server.seen), 2)
 
+    def test_a_message_sent_again_when_another_one_has_already_read_the_new_token(self):
+        """Two messages at once after a restart: both get a 401, and the first one replaces the token."""
+        out = io.BytesIO()
+
+        def reread():
+            relay.token = TOKEN     # what the other message does in the meantime
+            return TOKEN
+
+        relay = bridge.Bridge("tg_test", f"http://127.0.0.1:{self.port}/mcp", "before-the-restart", out=out,
+                              owned=lambda port: True, reread=reread)
+        relay.run(lines(request(1)))
+        self.assertEqual(json.loads(out.getvalue()).get("result"), {"echo": "tools/list"})
+        self.assertEqual(len(self.server.seen), 2)
+
     def test_a_401_with_an_unchanged_token_is_not_sent_again(self):
         got = relay(self.port, request(1), token="wrong-token", reread=lambda: "wrong-token")
         self.assertIn("token", got[0]["error"]["message"])

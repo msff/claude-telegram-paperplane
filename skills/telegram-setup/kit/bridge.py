@@ -98,18 +98,20 @@ class Bridge:
         """Send one message; the parsed reply, or None when the server accepted it without one.
 
         A 401 comes from the guard before the connector runs anything, so after
-        one the message goes out once more if the token has changed since.
+        one the message goes out once more if the token is another one than it was
+        sent with. Messages run at the same time, so self.token may be new already.
         """
         if not self.token and self.reread:
             self.token = self.reread()
         if not self.token:
             raise Unreachable("has no hosting token in the Keychain")
-        status, data = self.send(body)
+        sent = self.token
+        status, data = self.send(body, sent)
         if status == 401 and self.reread:
             fresh = self.reread()
-            if fresh and fresh != self.token:
+            if fresh and fresh != sent:
                 self.token = fresh
-                status, data = self.send(body)
+                status, data = self.send(body, fresh)
         if status == 401:
             raise Unreachable("refused the token (it does not match the one in the Keychain)")
         if status == 403:
@@ -121,7 +123,7 @@ class Bridge:
         except ValueError:
             raise Unreachable(f"sent a reply that is not JSON (HTTP {status})") from None
 
-    def send(self, body):
+    def send(self, body, token):
         """POST once to our own listener; the HTTP status and body."""
         deadline = time.monotonic() + self.retry
         delay = 0.25
@@ -145,7 +147,7 @@ class Bridge:
                 raise Unreachable(f"port {self.port} is held by a process that is not yours, "
                                   "so the token was not sent")
             headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                       "Authorization": f"Bearer {self.token}", **self.learned}
+                       "Authorization": f"Bearer {token}", **self.learned}
             conn.request("POST", self.path, body=body, headers=headers)
             resp = conn.getresponse()
             data = resp.read()
