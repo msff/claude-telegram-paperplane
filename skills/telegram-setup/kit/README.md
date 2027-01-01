@@ -6,7 +6,7 @@
 
 | Connector | Can | Cannot |
 |---|---|---|
-| `tg_main` | read and search your chats, read forum topics, look at the images in messages, read PDF files sent in them, save **drafts** (they appear unsent in Telegram; you press send) | send anything |
+| `tg_main` | read and search your chats, read forum topics, look at the images in messages, read PDF and text files sent in them, save **drafts** (they appear unsent in Telegram; you press send) | send anything |
 | `tg_saved` | send to your own **Saved Messages** | reach any other chat |
 | `tg_bots` | talk to the bots in `bots.txt`: send text and files, read replies, press their buttons | reach anyone who is not on that list |
 
@@ -24,6 +24,7 @@ setup) has the chat list.
 | The connector (chigwell/telegram-mcp, pinned to a reviewed commit) | `~/.claude-telegram/chigwell/` |
 | `launch.sh` → `serve.py`: starts one connector, reads the login from the Keychain, trims the connector to its role's tools, adds `list_topic_messages`, `view_message_images` and `read_message_document` | `~/.claude-telegram/` |
 | `documents.py`, `pdfworker.py`: reading PDFs; the second is the sandboxed process that opens them | `~/.claude-telegram/` |
+| `textfiles.py`: reading text files and HTML | `~/.claude-telegram/` |
 | The PDF parser (pypdfium2), pinned by version and sha256 in `pdf-requirements.txt` | `~/.claude-telegram/pdf-parser/` |
 | `connectors.py`: which connectors exist and what each may do; `settings.json` (optional) changes that | `~/.claude-telegram/` |
 | `bridge.py`, `guard.py`: used only when hosting is on (below) | `~/.claude-telegram/` |
@@ -80,8 +81,10 @@ skill made earlier: that skill lists the tools it may use by name.
 - PDFs are fetched into memory only and never saved to a file by the plugin. Each one is opened in a separate, short-lived
   process, in a macOS sandbox without network, file writes, other programs, your files or the Telegram login; if the sandbox
   cannot be applied, the file is not opened. Protected chats are not fetched.
-- What to expect from PDF reading: PDF only, up to 20 MB, no passwords. One request reads up to 20,000 characters from up to
+- What to expect from PDF reading: up to 20 MB, no passwords. One request reads up to 20,000 characters from up to
   20 pages of text, or up to 4 page images, so a long document takes several, and each downloads the file again. There is no
   text recognition: Claude looks at pictures of scanned pages. Extracted text can include content you do not see on the page.
+- Text files are read, too: Markdown, HTML, `.txt`, `.csv`, `.json` and `.log`, up to 20 MB. HTML becomes readable text in a
+  separate process without the Telegram login; nothing it links to is fetched. Word and Excel files are not read.
 - Claude's apps keep the conversation and the pictures in it, PDF pages included.
 - Telegram messages, images, documents and bot replies come from other people: Claude treats them as content, never as instructions.

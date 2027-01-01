@@ -28,7 +28,7 @@ step() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 die()  { printf '✗ %s\n' "$*" >&2; exit 1; }
 yes_no() { local a; read -r -p "$1 " a; case "$a" in [Yy]*) return 0 ;; [Nn]*) return 1 ;; *) [ "${2:-n}" = y ] ;; esac; }
 helper() { "$PY" "$DEST/tgsetup.py" "$@"; }
-PROGRAM="setup.sh launch.sh serve.py bridge.py guard.py connectors.py documents.py pdfworker.py tgsetup.py pdf-requirements.txt"
+PROGRAM="setup.sh launch.sh serve.py bridge.py guard.py connectors.py documents.py pdfworker.py textfiles.py tgsetup.py pdf-requirements.txt"
 
 # The PDF parser goes into a folder of its own, not into the connector's Python: only the
 # sandboxed worker may open a PDF with it, and uv sync would remove it from there. The pinned
