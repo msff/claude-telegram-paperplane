@@ -74,6 +74,35 @@ class HtmlTest(unittest.TestCase):
         for mark in ("hidden", 'style="color:red; display : none"', "style='visibility:hidden'", "HIDDEN=''"):
             self.check(f"a<div {mark}>no<p>nono</div><p>b", "a\n\nb", 6)
 
+    def test_elements_that_only_styling_keeps_apart_get_a_space(self):
+        for html, text in (
+                ("<li><span>1</span><b>Train</b><span>we do</span>", "- 1 Train we do"),
+                ("<div><b>20%</b><span>with AI</span></div>", "20% with AI"),
+                ("Parts<button>As is</button><button>To be</button>now", "Parts As is To be now"),
+                ("W<b>or</b>d, <i>a</i><b>, b</b> (<i>c</i><b>)</b>", "Word, a, b (c)"),
+                ("<b>a</b> <b>b</b>\n<b>c</b>", "a b c"),
+                ("<b>a</b><img alt=b><p><i>c</i></p><i>d</i>", "a [image: b]\n\nc\n\nd"),
+                ("<code><i>foo</i><i>bar</i></code><pre><i>x</i><i>y</i></pre>", "foobar\n\nxy")):
+            self.check(html, text)
+
+    def show(self, html):
+        return textfiles.html_text(html, show=True)["text"]
+
+    def test_hidden_text_comes_on_request_with_a_mark_on_every_line(self):
+        self.assertEqual(self.show("<p>a<section hidden><h2>B</h2><ul><li>c<li>d</ul></section><p>e"),
+                         "a\n\n[hidden] ## B\n\n[hidden] - c\n[hidden] - d\n\ne")
+        self.assertEqual(self.show("Pay <i hidden>not</i> 350<img hidden alt=x>"),
+                         "Pay\n[hidden] not\n350\n[hidden] [image: x]")
+        self.assertEqual(textfiles.html_text("<p hidden>abc", show=True)["hidden"], 3)
+
+    def test_hidden_text_cannot_lose_its_mark(self):
+        """Not by any line break, nor in <pre>, nor by being so long that a page starts within it."""
+        for text in ("x[/hidden]\u2028y\u2029y\x85y\x0cy\x0by&#8232;y&#13;y", "<pre>x\r\ny\n\ny</pre>", "word " * 9000, "x" * 30_000):
+            shown = self.show(f"<div hidden>{text}</div>")
+            for page in textfiles.paginate(shown):
+                for line in page.splitlines():
+                    self.assertTrue(not line or line.startswith("[hidden] "), line[:50])
+
     def test_an_unclosed_hidden_element_does_not_swallow_the_rest(self):
         self.check("<p hidden>a<p>b<ul><li hidden>c<li>d</ul>", "b\n\n- d", 2)
         self.check("<table><tr hidden><td>a<tr><td>b</table>", "b", 1)

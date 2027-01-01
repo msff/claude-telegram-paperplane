@@ -880,7 +880,7 @@ async def _download(kit, cl, media, name, seconds):
     return data
 
 
-async def _html(html, seconds):
+async def _html(html, show, seconds):
     """What textfiles.html_text makes of this HTML, from a process that gets this long; None when it gave nothing.
 
     The process gets no environment, like the PDF reader. However this ends, it is killed.
@@ -888,8 +888,8 @@ async def _html(html, seconds):
     import asyncio
     pipe, nothing = asyncio.subprocess.PIPE, asyncio.subprocess.DEVNULL
     child = await asyncio.create_subprocess_exec(
-        sys.executable, "-I", "-B", textfiles.__file__, stdin=pipe, stdout=pipe, stderr=nothing, env={}, cwd="/",
-        start_new_session=True)
+        sys.executable, "-I", "-B", textfiles.__file__, *(["hidden"] if show else []),
+        stdin=pipe, stdout=pipe, stderr=nothing, env={}, cwd="/", start_new_session=True)
     try:
         out, _ = await asyncio.wait_for(child.communicate(html.encode("utf-8", "replace")), seconds)
         return json.loads(out) if child.returncode == 0 else None
@@ -902,8 +902,8 @@ async def _html(html, seconds):
             await child.communicate()       # until it is gone and its pipes are closed
 
 
-async def _read_text(data, name, form, request, seconds):
-    """A text file as (page count, results, notes) for compose_answer."""
+async def _read_text(data, name, form, request, call, seconds):
+    """A text file as (page count, results, notes) for compose_answer. call: as in its facts."""
     html = form == textfiles.HTML
     decoded = textfiles.decode(data, html)
     if decoded is None:
@@ -911,16 +911,22 @@ async def _read_text(data, name, form, request, seconds):
     text, encoding = decoded
     hidden = 0
     if html:
-        shown = await _html(text, seconds)
+        shown = await _html(text, "hidden" in call, seconds)
         if shown is None:
             raise _NotRead(f'"{name}" could not be turned into text: it took too long, or the program for it failed. '
                            f"{ONCE_MORE}")
         text, hidden = shown["text"], shown["hidden"]
     notes = []
-    if hidden:
-        notes.append(f"Hidden: {_some(hidden, 'character')} that the HTML itself marks as hidden left out. What only a "
-                     "stylesheet hides is in the text.")
+    if hidden and "hidden" in call:
+        notes.append(f"Hidden: {_some(hidden, 'character')} that the HTML itself marks as hidden included, in the "
+                     f"lines that start with {textfiles.HIDDEN_LINE.strip()}. Someone who opens the file may never see them.")
+    elif hidden:
+        everything, = _calls({"call": {**call, "hidden": True}}, [(1, None)], "text")
+        notes.append(f"Hidden: {_some(hidden, 'character')} that the HTML itself marks as hidden left out, such as "
+                     f"parts that open on a click. To read the file with them, call {everything}")
     if not text.strip():
+        if hidden:
+            raise _NotRead(f'"{name}" shows no text. {notes[0]}')
         raise _NotRead(" ".join([f'"{name}" has no text in it, so there is nothing to read.', *notes,
                                  "Calling again will not help."]))
     if encoding:
@@ -993,7 +999,7 @@ def _pictures(kit, reading):
     return pictures, results, reading.stopped, reading.crashed
 
 
-async def _read(rt, kit, chat_id, message_id, request, output, account):
+async def _read(rt, kit, chat_id, message_id, request, output, account, hidden=False):
     """read_message_document once its arguments are checked: a string, or the blocks of an image answer."""
     images = output == "images"
     if images:
@@ -1017,8 +1023,10 @@ async def _read(rt, kit, chat_id, message_id, request, output, account):
         if images:
             raise _NotRead(f'"{name}" is a text file ({form}), so there are no page images of it. Call again with '
                            'output="text".')
+        if hidden and form == textfiles.HTML:
+            about["call"]["hidden"] = True      # the calls that read the rest have to count the same pages
         data = await _download(kit, cl, media, name, clock.end - HELLO_SECONDS - time.monotonic())
-        count, results, notes = await _read_text(data, name, form, request,
+        count, results, notes = await _read_text(data, name, form, request, about["call"],
                                                  max(HELLO_SECONDS, clock.end - time.monotonic()))
         return compose_answer(request, count, output, results,
                               {**about, "size": len(data), "form_fields": False, "notes": notes}).text
@@ -1071,6 +1079,7 @@ def register(rt, kit):
         message_id: int,
         pages: Union[int, str] = "",
         output: Literal["text", "images"] = "text",
+        hidden: bool = False,
         account: str = None,
     ):
         """
@@ -1093,6 +1102,8 @@ def register(rt, kit):
             output: "text", or "images" to see the pages of a PDF: for scans (there is no text
                 recognition) and where layout matters (tables, forms, stamps, drawings). Text
                 can include content a reader does not see; images show the page as it looks.
+            hidden: HTML only. True adds what the HTML marks as hidden (tabs, folded parts),
+                each line marked [hidden]. An answer that leaves such text out says so.
 
         Per call: up to 20 pages and 20,000 characters of text, or up to 4 page images. The
         first line says which pages came back out of how many; the rest is named with the call
@@ -1108,7 +1119,7 @@ def register(rt, kit):
         if problem:
             return problem
         try:
-            return await _read(rt, kit, chat_id, message_id, request, output, account)
+            return await _read(rt, kit, chat_id, message_id, request, output, account, hidden)
         except _NotRead as e:
             return str(e)
         except kit.OutOfTime:
